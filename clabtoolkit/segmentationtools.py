@@ -225,7 +225,6 @@ def abased_parcellation(
         )  # Running container command
 
         # Deleting the warped images
-        cmd_bashargs = ["rm", tmp_xfm_basename + "*Warped.nii.gz"]
         warped_imgs = glob(tmp_xfm_basename + "*Warped.nii.gz")
         if len(warped_imgs) > 0:
             for w_img in warped_imgs:
