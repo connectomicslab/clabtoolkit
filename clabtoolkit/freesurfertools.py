@@ -5073,6 +5073,109 @@ class FreeSurferSubject:
         return ind_annot
 
     ####################################################################################################
+    def create_mid_surface(
+        self,
+        hemi: str | list[str] = ("lh", "rh"),
+        fraction: float = 0.5,
+        surf_name: str = "mid",
+        overwrite: bool = False,
+        verbose: bool = False,
+    ) -> dict:
+        """
+        Create an intermediate surface between the white and pial surfaces.
+
+        Each vertex is placed at ``(1 - fraction) * white + fraction * pial``.
+        The volume geometry header of the white surface is copied to the output,
+        so the new surface stays aligned with the subject's volumes.
+
+        Parameters
+        ----------
+        hemi : str or list of str, optional
+            Hemisphere(s) to process ('lh', 'rh'). Default is both.
+
+        fraction : float, optional
+            Position between white (0) and pial (1). Default is 0.5 (midthickness).
+
+        surf_name : str, optional
+            Output name; files are written to ``surf/{hemi}.{surf_name}``.
+            Default is 'mid'.
+
+        overwrite : bool, optional
+            If True, overwrite existing output files. Default is False.
+
+        verbose : bool, optional
+            If True, print progress messages. Default is False.
+
+        Returns
+        -------
+        dict
+            Output file path for each processed hemisphere.
+
+        Raises
+        ------
+        ValueError
+            If ``hemi`` or ``fraction`` is invalid, or the white and pial meshes
+            do not share the same topology.
+
+        FileNotFoundError
+            If the white or pial surface is missing.
+
+        Examples
+        --------
+        >>> subj = FreeSurferSubject("bert")
+        >>> subj.create_mid_surface()
+        {'lh': '.../bert/surf/lh.mid', 'rh': '.../bert/surf/rh.mid'}
+        >>> subj.create_mid_surface(hemi="lh", fraction=0.25, surf_name="infra")
+        {'lh': '.../bert/surf/lh.infra'}
+        """
+        hemis = [hemi] if isinstance(hemi, str) else list(hemi)
+        if not 0.0 <= fraction <= 1.0:
+            raise ValueError(f"fraction must be in [0, 1], got {fraction}")
+
+        surf_dir = os.path.join(self.subjs_dir, self.subj_id, "surf")
+        out_files = {}
+
+        for h in hemis:
+            if h not in ("lh", "rh"):
+                raise ValueError(f"hemi must be 'lh' or 'rh', got {h!r}")
+
+            out_file = os.path.join(surf_dir, f"{h}.{surf_name}")
+            out_files[h] = out_file
+
+            if os.path.isfile(out_file) and not overwrite:
+                if verbose:
+                    print(f"{out_file} exists, skipping (overwrite=False)")
+                continue
+
+            meshes = self.fs_files["surf"][h]["mesh"]
+            missing = [s for s in ("white", "pial") if not meshes.get(s)]
+            if missing:
+                raise FileNotFoundError(
+                    f"Missing {h} {' and '.join(missing)} surface in {surf_dir}"
+                )
+
+            white_v, white_f, meta = nib.freesurfer.read_geometry(
+                meshes["white"], read_metadata=True
+            )
+            pial_v, pial_f = nib.freesurfer.read_geometry(meshes["pial"])
+
+            if white_v.shape != pial_v.shape or not np.array_equal(white_f, pial_f):
+                raise ValueError(
+                    f"{h}.white and {h}.pial do not share the same mesh topology"
+                )
+
+            mid_v = (1.0 - fraction) * white_v + fraction * pial_v
+            nib.freesurfer.write_geometry(out_file, mid_v, white_f, volume_info=meta)
+
+            # Keep the file index in sync
+            meshes[surf_name] = out_file
+
+            if verbose:
+                print(f"Saved {out_file}")
+
+        return out_files
+
+    ####################################################################################################
     def surf2vol_from_files(
         self,
         hemi_parcs: list[str] | list[Path],
