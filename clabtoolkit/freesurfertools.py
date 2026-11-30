@@ -3589,7 +3589,8 @@ class FreeSurferSubject:
         Returns
         -------
         s_dict : dict
-            Surface mesh file paths (pial, white, inflated, sphere). Empty string if not found.
+            Surface mesh file paths (pial, white, inflated, sphere, mid). Empty string if not found.
+            The mid surface is not a recon-all output; see :meth:`create_mid_surface`.
 
         m_dict : dict
             Morphometric map file paths (curv, sulc, thickness, area, volume, lgi). Empty string if not found.
@@ -3624,6 +3625,8 @@ class FreeSurferSubject:
             "sphere": cltmisc_utils.exist_file(
                 os.path.join(surf_dir, f"{hemi}.sphere")
             ),
+            # Not produced by recon-all; created by create_mid_surface
+            "mid": cltmisc_utils.exist_file(os.path.join(surf_dir, f"{hemi}.mid")),
         }
         s_count += sum([1 for key in s_dict.keys() if s_dict[key] != ""])
 
