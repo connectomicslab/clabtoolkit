@@ -2984,6 +2984,32 @@ class TestSurfaceToVolume:
         assert index["wm-lh-bankssts"] == 3000
         assert index["wm-rh-bankssts"] == 4000
 
+    def test_mixed_white_matter_writes_the_color_tables(
+        self, tmp_path, subject, fake_run, fs_home
+    ):
+        # The mixed white matter step saves the volume again. It used to write a
+        # placeholder .lut there, so the export of the real one failed with
+        # overwrite=False and left the placeholder behind.
+        fake_run.creates = self.creates_volume((0, 10, 1001, 3001, 4001))
+        out = tmp_path / "aparc.nii.gz"
+        subject.surf2vol(
+            "aparc", out, gm_grow=2, bool_mixwm=True, color_table=["tsv", "lut"]
+        )
+        lut = (tmp_path / "aparc.lut").read_text()
+        assert "ctx-lh-bankssts" in lut and "auto-roi" not in lut
+        assert not any(
+            n.startswith("wm-")
+            for n in pd.read_csv(tmp_path / "aparc.tsv", sep="\t")["name"]
+        )
+        # The white matter labels are mixed into the cortical ones
+        assert nib.load(str(out)).get_fdata().ravel().tolist() == [
+            0,
+            10,
+            1001,
+            1001,
+            2001,
+        ]
+
     def test_color_table_formats_are_validated(
         self, tmp_path, subject, fake_run, fs_home
     ):

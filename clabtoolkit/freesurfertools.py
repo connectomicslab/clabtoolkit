@@ -5529,7 +5529,10 @@ class FreeSurferSubject:
                 parc_vol[mask] = parc_vol[mask] - 2000
                 parc.data = parc_vol
                 parc.adjust_values()
-                parc.save_parcellation(out_file=out_vol)
+                # Only the image: the color tables are written below, from the
+                # annotation. A table written here would carry placeholder names
+                # and block that export when overwrite is False.
+                parc.save_parcellation(out_file=out_vol, lut_type=None)
 
             if color_table is not None:
                 temp_iparc = nib.load(out_vol)
