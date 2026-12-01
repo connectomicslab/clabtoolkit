@@ -2,8 +2,8 @@
 History
 =======
 
-Unreleased
-----------
+0.6.4 (2026-12-01)
+------------------
 
 * New ``FreeSurferSubject.create_mid_surface`` method: creates a surface between the white and pial surfaces of each hemisphere (``hemi``, both by default), with each vertex at ``(1 - fraction) * white + fraction * pial`` (``fraction`` 0.5 by default, the midthickness). It is saved as ``surf/<hemi>.<surf_name>`` (``mid`` by default) with the volume geometry header of the white surface, so it stays aligned with the volumes of the subject, and added to ``fs_files``. An existing file is kept unless ``overwrite=True``; an invalid ``hemi`` or ``fraction``, or white and pial surfaces with different topologies, raise a ``ValueError``, and a missing white or pial surface a ``FileNotFoundError``. ``get_hemi_dicts`` now also looks for ``surf/<hemi>.mid``, so the mid surface is in ``fs_files["surf"][<hemi>]["mesh"]["mid"]`` (an empty string when it does not exist) and counts in ``fs_files_count["surf"]``
 * ``FreeSurferSubject.surf2vol`` with ``bool_mixwm=True`` no longer fails on a new volume with ``FileExistsError: Output file already exists: <volume>.lut``. The mixed white matter step saved the volume again with ``Parcellation.save_parcellation``, which also wrote a ``.lut`` with placeholder names (``auto-roi-*``); the export of the real color table then refused to replace it when ``overwrite=False`` (the default), so the call failed and left the volume with the placeholder ``.lut``. That step now saves only the image (``lut_type=None``), and the color tables are written from the annotation as without ``bool_mixwm``
