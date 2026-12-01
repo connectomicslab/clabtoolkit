@@ -2035,13 +2035,23 @@ class TestHemiDicts:
         subj = make_touched_subject(subjects, "full", 3)
         subject = FreeSurferSubject("full", subjects)
         s, m, p, t, s_cnt, m_cnt, p_cnt, t_cnt = subject.get_hemi_dicts(str(subj), "lh")
-        assert set(s) == {"pial", "white", "inflated", "sphere"}
+        assert set(s) == {"pial", "white", "inflated", "sphere", "mid"}
         assert set(m) == {"curv", "sulc", "thickness", "area", "volume", "lgi"}
         assert set(p) == {"desikan", "destrieux", "dkt"}
         assert set(t) == {"desikan", "destrieux", "dkt", "curv"}
         assert (s_cnt, m_cnt, p_cnt, t_cnt) == (4, 5, 3, 4)
         assert s["pial"] == str(subj / "surf" / "lh.pial")
         assert m["lgi"] == ""
+        # recon-all does not make the mid surface (create_mid_surface does)
+        assert s["mid"] == ""
+
+    def test_mid_surface_is_indexed_and_counted(self, subjects):
+        subj = make_touched_subject(subjects, "full", 3)
+        touch(subj / "surf" / "lh.mid")
+        subject = FreeSurferSubject("full", subjects)
+        s, _, _, _, s_cnt, _, _, _ = subject.get_hemi_dicts(str(subj), "lh")
+        assert s["mid"] == str(subj / "surf" / "lh.mid")
+        assert s_cnt == 5
 
     def test_right_hemisphere(self, subjects):
         subj = make_touched_subject(subjects, "full", 3)

@@ -188,7 +188,9 @@ class TestGetFullnames:
 
     def test_custom_dictionary(self):
         config = {"metric": {"custom": {"fullname": "Custom metric", "units": "kg"}}}
-        assert cltmorph.get_fullnames("Custom", metrics_json=config) == ["Custom metric"]
+        assert cltmorph.get_fullnames("Custom", metrics_json=config) == [
+            "Custom metric"
+        ]
 
     def test_entry_without_fullname_keeps_its_name(self):
         config = {"metric": {"custom": {"units": "kg"}}}
@@ -2703,7 +2705,9 @@ class TestConfigurationFiles:
         cltmorph._default_network_metrics.cache_clear()
 
     def test_units_are_read_from_the_configuration(self, fake_package):
-        fake_package(json.dumps({"metric": {"Thickness": {"fullname": "Thick", "units": "um"}}}))
+        fake_package(
+            json.dumps({"metric": {"Thickness": {"fullname": "Thick", "units": "um"}}})
+        )
         assert cltmorph.get_units("thickness") == ["um"]
 
     def test_units_with_a_missing_configuration(self, fake_package):

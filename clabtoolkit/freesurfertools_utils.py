@@ -1298,9 +1298,11 @@ def qc_build_html(metadata: dict, legends: dict, regions: list = None) -> str:
         ),
         row(
             "Missing reports",
-            ", ".join(f"<code>{escape(m)}</code>" for m in missing)
-            if missing
-            else "none",
+            (
+                ", ".join(f"<code>{escape(m)}</code>" for m in missing)
+                if missing
+                else "none"
+            ),
         ),
         row(
             "Slices",
