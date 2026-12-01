@@ -75,9 +75,10 @@ def _quiet():
 @pytest.fixture
 def cm_units(monkeypatch):
     """Report areas in cm2 and volumes in cm3, instead of the mm2 / mm3 of config.json."""
-    lookup = dict(cltmorph._default_units_lookup())
-    lookup.update({"area": "cm2", "volume": "cm3"})
-    monkeypatch.setattr(cltmorph, "_default_units_lookup", lambda: lookup)
+    lookup = {k: dict(v) for k, v in cltmorph._default_metric_lookup().items()}
+    lookup["area"]["units"] = "cm2"
+    lookup["volume"]["units"] = "cm3"
+    monkeypatch.setattr(cltmorph, "_default_metric_lookup", lambda: lookup)
 
 
 @pytest.fixture
@@ -126,7 +127,15 @@ class TestGetUnits:
     def test_unknown_metric_is_reported_as_unknown(self):
         assert cltmorph.get_units(["not_a_metric", "thickness"]) == ["unknown", "mm"]
 
-    def test_dict_with_metrics_units_key(self):
+    def test_dict_with_metric_key(self):
+        config = {"metric": {"Custom": {"fullname": "Custom metric", "units": "kg"}}}
+        assert cltmorph.get_units("custom", metrics_json=config) == ["kg"]
+
+    def test_entry_without_units_is_unknown(self):
+        config = {"metric": {"custom": {"fullname": "Custom metric"}}}
+        assert cltmorph.get_units("custom", metrics_json=config) == ["unknown"]
+
+    def test_legacy_metrics_units_key_is_still_accepted(self):
         config = {"metrics_units": {"Custom": "kg"}}
         assert cltmorph.get_units("custom", metrics_json=config) == ["kg"]
 
@@ -140,7 +149,7 @@ class TestGetUnits:
 
     def test_json_file(self, tmp_path):
         path = tmp_path / "units.json"
-        path.write_text(json.dumps({"metrics_units": {"custom": "kg"}}))
+        path.write_text(json.dumps({"metric": {"custom": {"units": "kg"}}}))
         assert cltmorph.get_units("custom", metrics_json=path) == ["kg"]
         assert cltmorph.get_units("custom", metrics_json=str(path)) == ["kg"]
 
@@ -154,15 +163,43 @@ class TestGetUnits:
         with pytest.raises(ValueError, match="Invalid JSON format"):
             cltmorph.get_units("custom", metrics_json=path)
 
-    def test_file_without_metrics_units_is_rejected(self, tmp_path):
+    def test_file_without_metric_key_is_rejected(self, tmp_path):
         path = tmp_path / "other.json"
         path.write_text(json.dumps({"something": 1}))
-        with pytest.raises(ValueError, match="metrics_units"):
+        with pytest.raises(ValueError, match="'metric'"):
             cltmorph.get_units("custom", metrics_json=path)
 
     def test_invalid_type_is_rejected(self):
         with pytest.raises(ValueError, match="metrics_json must be"):
             cltmorph.get_units("custom", metrics_json=5)
+
+
+####################################################################################################
+class TestGetFullnames:
+    def test_default_fullnames(self):
+        assert cltmorph.get_fullnames("thickness") == ["Cortical thickness"]
+        assert cltmorph.get_fullnames(["fa", "MD"]) == [
+            "Fractional anisotropy",
+            "Mean diffusivity",
+        ]
+
+    def test_unknown_metric_keeps_its_name(self):
+        assert cltmorph.get_fullnames(["not_a_metric"]) == ["not_a_metric"]
+
+    def test_custom_dictionary(self):
+        config = {"metric": {"custom": {"fullname": "Custom metric", "units": "kg"}}}
+        assert cltmorph.get_fullnames("Custom", metrics_json=config) == [
+            "Custom metric"
+        ]
+
+    def test_entry_without_fullname_keeps_its_name(self):
+        config = {"metric": {"custom": {"units": "kg"}}}
+        assert cltmorph.get_fullnames("custom", metrics_json=config) == ["custom"]
+
+    def test_every_default_metric_has_fullname_and_units(self):
+        for name, info in cltmorph._default_metric_lookup().items():
+            assert info["fullname"] != name or name in {"volume"}, name
+            assert info["units"] != "unknown", name
 
 
 ####################################################################################################
@@ -2659,16 +2696,18 @@ class TestConfigurationFiles:
         def install(text):
             package = self.use_config(tmp_path, text)
             cltmorph.__file__ = str(package / "morphometrytools.py")
-            cltmorph._default_units_lookup.cache_clear()
+            cltmorph._default_metric_lookup.cache_clear()
             cltmorph._default_network_metrics.cache_clear()
 
         yield install
         cltmorph.__file__ = original
-        cltmorph._default_units_lookup.cache_clear()
+        cltmorph._default_metric_lookup.cache_clear()
         cltmorph._default_network_metrics.cache_clear()
 
     def test_units_are_read_from_the_configuration(self, fake_package):
-        fake_package(json.dumps({"metrics_units": {"Thickness": "um"}}))
+        fake_package(
+            json.dumps({"metric": {"Thickness": {"fullname": "Thick", "units": "um"}}})
+        )
         assert cltmorph.get_units("thickness") == ["um"]
 
     def test_units_with_a_missing_configuration(self, fake_package):
@@ -2708,7 +2747,7 @@ class TestConfigurationFiles:
             cltmorph._default_network_metrics()
 
     def test_default_metrics_without_the_network_metrics_entry(self, fake_package):
-        fake_package(json.dumps({"metrics_units": {}}))
+        fake_package(json.dumps({"metric": {}}))
         with pytest.raises(ValueError, match="'network_metrics' dictionary not found"):
             cltmorph._default_network_metrics()
 
@@ -3319,3 +3358,169 @@ class TestNetworkMetricsToTable:
         monkeypatch.setitem(sys.modules, "bct", None)
         with pytest.raises(ImportError, match="bctpy is required"):
             cltmorph.network_metrics_to_table(path_graph())
+
+
+####################################################################################################
+# Dashboard launcher
+####################################################################################################
+def free_port():
+    """A port that is free right now."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("localhost", 0))
+        return sock.getsockname()[1]
+
+
+def dashboard_is_running(process):
+    import urllib.request
+
+    with urllib.request.urlopen(f"{process.url}/_stcore/health", timeout=10) as reply:
+        return reply.read() == b"ok"
+
+
+@pytest.fixture
+def morpho_table(tmp_path):
+    table = tmp_path / "table.csv"
+    pd.DataFrame(
+        {
+            "Hemisphere": ["lh", "rh"],
+            "Supraregion": ["ctx", "ctx"],
+            "Region": ["ctx-lh-insula", "ctx-rh-insula"],
+            "Value": [1.0, 2.0],
+        }
+    ).to_csv(table, index=False)
+    return table
+
+
+@pytest.fixture
+def launched():
+    """Stops the dashboards launched by a test."""
+    processes = []
+    yield processes
+    for process in processes:
+        process.terminate()
+        process.wait()
+
+
+class TestLaunchDashboardErrors:
+    def test_missing_dependencies(self, monkeypatch, morpho_table):
+        monkeypatch.setattr(cltmorph.importlib.util, "find_spec", lambda name: None)
+        with pytest.raises(ImportError, match=r"clabtoolkit\[dashboard\]"):
+            cltmorph.launch_dashboard(morpho_table)
+
+    def test_missing_table(self, tmp_path):
+        pytest.importorskip("streamlit")
+        pytest.importorskip("plotly")
+        with pytest.raises(FileNotFoundError, match="does not exist"):
+            cltmorph.launch_dashboard(tmp_path / "missing.csv")
+
+    def test_invalid_table_type(self):
+        pytest.importorskip("streamlit")
+        pytest.importorskip("plotly")
+        with pytest.raises(TypeError, match="DataFrame"):
+            cltmorph.launch_dashboard(123)
+
+
+class TestLaunchDashboard:
+    @pytest.fixture(autouse=True)
+    def _needs_dashboard_packages(self):
+        pytest.importorskip("streamlit")
+        pytest.importorskip("plotly")
+
+    def test_launch_with_file(self, morpho_table, launched, capsys):
+        port = free_port()
+        process = cltmorph.launch_dashboard(morpho_table, port=port, open_browser=False)
+        launched.append(process)
+
+        assert process.url == f"http://localhost:{port}"
+        assert process.args[-2:] == ["--table", str(morpho_table)]
+        assert dashboard_is_running(process)
+        assert process.url in capsys.readouterr().out
+
+        process.terminate()
+        process.wait()
+        assert process.poll() is not None
+
+    def test_launch_with_dataframe(self, morpho_table, launched):
+        df = pd.read_csv(morpho_table)
+        process = cltmorph.launch_dashboard(df, port=free_port(), open_browser=False)
+        launched.append(process)
+
+        # The DataFrame is saved to a temporary csv file
+        saved = process.args[-1]
+        assert process.args[-2] == "--table"
+        pd.testing.assert_frame_equal(pd.read_csv(saved), df)
+        assert dashboard_is_running(process)
+
+    def test_launch_without_table(self, launched):
+        process = cltmorph.launch_dashboard(port=free_port(), open_browser=False)
+        launched.append(process)
+        assert "--table" not in process.args
+        assert dashboard_is_running(process)
+
+    def test_port_in_use(self, morpho_table, launched, capsys):
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+            busy.bind(("localhost", 0))
+            busy.listen()
+            port = busy.getsockname()[1]
+            process = cltmorph.launch_dashboard(
+                morpho_table, port=port, open_browser=False
+            )
+            launched.append(process)
+
+        used = int(process.url.rsplit(":", 1)[1])
+        assert port < used < port + 50
+        assert f"The port {port} is in use" in capsys.readouterr().out
+
+    def test_open_browser(self, morpho_table, launched, monkeypatch):
+        opened = []
+        monkeypatch.setattr(cltmorph.webbrowser, "open", opened.append)
+        process = cltmorph.launch_dashboard(morpho_table, port=free_port())
+        launched.append(process)
+        assert opened == [process.url]
+
+
+class TestDashboardCommand:
+    def test_arguments(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(
+            cltmorph, "launch_dashboard", lambda *a, **k: calls.append((a, k))
+        )
+
+        monkeypatch.setattr(sys, "argv", ["clabtoolkit-morpho-dashboard"])
+        cltmorph._dashboard_cli()
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["clabtoolkit-morpho-dashboard", "t.csv", "--port", "8600", "--no-browser"],
+        )
+        cltmorph._dashboard_cli()
+
+        assert calls == [
+            ((None,), {"port": 8501, "open_browser": True, "block": True}),
+            (("t.csv",), {"port": 8600, "open_browser": False, "block": True}),
+        ]
+
+    def test_error_message(self, monkeypatch, tmp_path):
+        pytest.importorskip("streamlit")
+        pytest.importorskip("plotly")
+        missing = str(tmp_path / "missing.csv")
+        monkeypatch.setattr(sys, "argv", ["clabtoolkit-morpho-dashboard", missing])
+        with pytest.raises(SystemExit, match="does not exist"):
+            cltmorph._dashboard_cli()
+
+    def test_command_is_declared(self):
+        import tomllib
+        from pathlib import Path
+
+        pyproject = Path(__file__).parent.parent / "pyproject.toml"
+        config = tomllib.loads(pyproject.read_text())["project"]
+        assert (
+            config["scripts"]["clabtoolkit-morpho-dashboard"]
+            == "clabtoolkit.morphometrytools:_dashboard_cli"
+        )
+        packages = " ".join(config["optional-dependencies"]["dashboard"])
+        assert "streamlit" in packages and "plotly" in packages

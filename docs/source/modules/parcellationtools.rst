@@ -12,6 +12,7 @@ Key Features
 - Region adjacency, centroids and regionwise time series
 - Multi-format support (NIfTI, TSV, LUT)
 - Parcellation harmonization, rearranging and value replacement
+- Interactive orthogonal viewer of the parcellation, alone or over an image
 
 API reference
 -------------
@@ -63,6 +64,9 @@ Analysis:
 - ``merge_ctx_wm()``: Merge cortical gray matter and its adjacent white matter
 - ``create_5tt()``: Create a 5-tissue-type image
 
+Visualization:
+- ``plot()``: Show the parcellation in an orthogonal viewer (axial, coronal and sagittal views, with or without the 3D view), alone or over an image, or save the figure
+
 Colour Tables and I/O:
 - ``load_colortable()``: Load and attach a colour lookup table
 - ``export_colortable()``: Export the colour table
@@ -73,6 +77,8 @@ Maintenance:
 - ``adjust_values()``: Adjust the parcellation values
 - ``replace_labels()`` / ``replace_names()``: Replace region codes or names, including group replacements
 - ``relabel_regions()`` / ``rename_regions()``: Relabel or rename regions with a dictionary
+- ``relabel_by_colortable()``: Give the regions the codes, colours and opacities of a reference colour table, matched by name
+- ``correct_wm_labels()``: Give the cortical white matter regions the code of their cortical region plus 3000, per hemisphere
 - ``sort_index()``: Sort the region index
 - ``rearrange()``: Rearrange the region codes
 - ``harmonize()``: Harmonize the parcellation against a reference

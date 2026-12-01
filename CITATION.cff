@@ -6,10 +6,9 @@ abstract: >-
   A Python toolkit for neuroimaging data processing and analysis, designed for
   brain connectivity data, BIDS datasets and the file formats used in
   neuroimaging.
-version: 0.6.3
-date-released: 2026-11-04
+version: 0.6.4
+date-released: 2026-12-01
 license: Apache-2.0
-doi: "10.5281/zenodo.23944335"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.23540587"

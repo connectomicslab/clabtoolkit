@@ -45,6 +45,8 @@ Parcellation Processing:
 - ``correct_vertexwise_parcellation()``: Fix unlabeled vertices in a parcellation
 - ``fill_parcellation()``: Fill a parcellation using a label and surface file
 - ``group_into_lobes()``: Group regions into anatomical lobes
+- ``group_by_names()``: Group regions by name substrings into a coarser parcellation, with a color for each group
+- ``replace_color()``: Replace the color of a region, updating its code in the color table and in the vertices
 - ``complete_table()``: Add a colour table entry for every vertex code missing from the table
 - ``map_values()``: Map regional values onto the annotation
 
@@ -70,6 +72,7 @@ Key Methods:
 - ``surface_hemi_morpho()``: Compute surface morphometry for one hemisphere
 - ``annot2ind()`` / ``gcs2ind()``: Map atlas annotations to individual space
 - ``surf2vol()``: Convert a surface atlas to a volumetric parcellation
+- ``surf2vol_from_files()``: Convert the annotation files of both hemispheres to a volumetric parcellation
 - ``conform2native()``: Convert conformed space back to native space
 
 Main Functions
@@ -128,6 +131,22 @@ Working with annotation files::
 
     # Group the regions into lobes
     annot.group_into_lobes(grouping="desikan", out_annot="/path/to/lh.lobes.annot")
+
+    # Group Desikan-Killiany regions by name. The annotation is modified in place.
+    # The code of a region is its packed RGB color, so every group needs its own color
+    annot.group_by_names(
+        {
+            "inferiorfrontal": {"names": ["parsorbitalis", "parstriangularis", "parsopercularis"], "color": "#641900"},
+            "middletemporal": {"names": ["middletemporal", "bankssts"], "color": "#A06432"},
+            "middlefrontal": {"names": ["rostralmiddlefrontal", "caudalmiddlefrontal"]},  # color generated
+        },
+        keep_ungrouped=True,  # False leaves the other vertices unlabeled
+    )
+
+    # Replace the color of a region. Its code (R + G * 256 + B * 65536) is updated
+    # in the color table and in its vertices
+    annot.replace_color("precentral", "#ffff00")
+    annot.replace_color("postcentral", (0, 255, 255))
 
 Working with a subject::
 

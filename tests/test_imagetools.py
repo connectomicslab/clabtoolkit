@@ -11,6 +11,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+import clabtoolkit.colorstools as cltcol
 import clabtoolkit.imagetools as cltimg
 import clabtoolkit.imagetools_utils as imgutils
 
@@ -767,6 +768,153 @@ class TestCroppedToNative:
 @pytest.mark.skipif(
     shutil.which("antsApplyTransforms") is None, reason="ANTs is not installed"
 )
+class TestReorientImage:
+    @staticmethod
+    def _world_values(img):
+        """Map every voxel's world coordinate to its value."""
+        data = np.asanyarray(img.dataobj)
+        idx = np.argwhere(np.ones(img.shape[:3], dtype=bool))
+        xyz = np.round(nib.affines.apply_affine(img.affine, idx), 3)
+        vals = data[idx[:, 0], idx[:, 1], idx[:, 2]]
+        order = np.lexsort(xyz.T)
+        return xyz[order], vals[order]
+
+    @pytest.fixture
+    def lps_img(self):
+        # Anisotropic LPS image with an unambiguous intensity pattern
+        affine = np.diag([-1.0, -2.0, 3.0, 1.0])
+        affine[:3, 3] = [50.0, 60.0, -40.0]
+        data = np.arange(4 * 5 * 6, dtype=np.int16).reshape(4, 5, 6)
+        return nib.Nifti1Image(data, affine)
+
+    def test_get_orientation(self, lps_img):
+        assert cltimg.get_orientation(lps_img.affine) == "LPS"
+        assert cltimg.get_orientation(AFFINE_MNI) == "LAS"
+
+    @pytest.mark.parametrize("code", ["RAS", "LAS", "LPI", "PIR", "SAL"])
+    def test_world_coordinates_are_preserved(self, lps_img, code):
+        out = cltimg.reorient_image(lps_img, orientation=code)
+        assert cltimg.get_orientation(out.affine) == code
+        xyz_in, vals_in = self._world_values(lps_img)
+        xyz_out, vals_out = self._world_values(out)
+        np.testing.assert_allclose(xyz_in, xyz_out)
+        np.testing.assert_array_equal(vals_in, vals_out)
+
+    def test_shape_and_zooms_follow_the_permutation(self, lps_img):
+        out = cltimg.reorient_image(lps_img, orientation="SAL")
+        assert out.shape == (6, 5, 4)
+        np.testing.assert_allclose(out.header.get_zooms(), (3.0, 2.0, 1.0))
+        assert out.get_data_dtype() == np.int16
+
+    def test_lowercase_code(self, lps_img):
+        out = cltimg.reorient_image(lps_img, orientation="las")
+        assert cltimg.get_orientation(out.affine) == "LAS"
+
+    def test_saves_to_file_and_creates_folder(self, lps_img, tmp_path):
+        in_file = tmp_path / "in.nii.gz"
+        nib.save(lps_img, in_file)
+        out_file = tmp_path / "new_folder" / "out.nii.gz"
+        result = cltimg.reorient_image(str(in_file), str(out_file))
+        assert result == str(out_file)
+        out = nib.load(out_file)
+        assert cltimg.get_orientation(out.affine) == "RAS"
+        np.testing.assert_array_equal(
+            self._world_values(lps_img)[1], self._world_values(out)[1]
+        )
+
+    def test_scaling_is_preserved_bit_exact(self, tmp_path):
+        affine = np.diag([-1.0, -1.0, 1.0, 1.0])
+        raw = np.arange(4 * 5 * 6, dtype=np.int16).reshape(4, 5, 6)
+        img = nib.Nifti1Image(raw, affine)
+        img.header.set_slope_inter(0.37, 11.5)
+        in_file = tmp_path / "scaled.nii.gz"
+        nib.save(img, in_file)
+        loaded = nib.load(in_file)
+
+        # Saved to disk
+        out = nib.load(cltimg.reorient_image(in_file, tmp_path / "out.nii.gz"))
+        assert (out.dataobj.slope, out.dataobj.inter) == (
+            loaded.dataobj.slope,
+            loaded.dataobj.inter,
+        )
+        assert out.get_data_dtype() == np.int16
+        np.testing.assert_array_equal(
+            out.dataobj.get_unscaled(), loaded.dataobj.get_unscaled()[::-1, ::-1, :]
+        )
+        np.testing.assert_array_equal(
+            out.get_fdata(), loaded.get_fdata()[::-1, ::-1, :]
+        )
+
+        # Returned in memory: the scaling must be applied as well
+        mem = cltimg.reorient_image(loaded)
+        np.testing.assert_array_equal(
+            mem.get_fdata(), loaded.get_fdata()[::-1, ::-1, :]
+        )
+
+    def test_qform_and_sform_are_reoriented_independently(self, lps_img):
+        qform = lps_img.affine.copy()
+        sform = AFFINE_MNI.copy()
+        lps_img.set_qform(qform, 1)
+        lps_img.set_sform(sform, 4)
+        out = cltimg.reorient_image(lps_img, orientation="RAS")
+        assert int(out.header["qform_code"]) == 1
+        assert int(out.header["sform_code"]) == 4
+        # Voxel (0, 0, 0) of the LAS input is voxel (3, 0, 0) of the RAS output
+        for old, new in ((qform, out.get_qform()), (sform, out.get_sform())):
+            np.testing.assert_allclose(
+                nib.affines.apply_affine(new, [3, 0, 0]),
+                nib.affines.apply_affine(old, [0, 0, 0]),
+                atol=1e-4,
+            )
+
+    def test_4d_image(self):
+        data = np.random.default_rng(0).random((4, 5, 6, 3)).astype(np.float32)
+        img = nib.Nifti1Image(data, AFFINE_MNI)
+        img.header.set_zooms((1.0, 1.0, 1.0, 2.5))
+        out = cltimg.reorient_image(img, orientation="RAS")
+        assert out.shape == (4, 5, 6, 3)
+        assert out.header.get_zooms()[3] == pytest.approx(2.5)
+        np.testing.assert_array_equal(np.asanyarray(out.dataobj), data[::-1])
+
+    def test_oblique_image_keeps_its_obliquity(self):
+        affine = _affine_oblique() @ np.diag([-1.0, 1.0, 1.0, 1.0])
+        data = np.arange(4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
+        img = nib.Nifti1Image(data, affine)
+        out = cltimg.reorient_image(img)
+        assert cltimg.get_orientation(out.affine) == "RAS"
+        xyz_in, vals_in = self._world_values(img)
+        xyz_out, vals_out = self._world_values(out)
+        np.testing.assert_allclose(xyz_in, xyz_out, atol=1e-3)
+        np.testing.assert_array_equal(vals_in, vals_out)
+
+    def test_mgh_image(self):
+        data = np.arange(4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
+        img = nib.MGHImage(data, AFFINE_MNI)
+        out = cltimg.reorient_image(img)
+        assert isinstance(out, nib.MGHImage)
+        assert cltimg.get_orientation(out.affine) == "RAS"
+        np.testing.assert_array_equal(np.asanyarray(out.dataobj), data[::-1])
+
+    def test_input_is_not_modified(self, lps_img):
+        affine, data = lps_img.affine.copy(), np.asanyarray(lps_img.dataobj).copy()
+        cltimg.reorient_image(lps_img, orientation="RAI")
+        np.testing.assert_array_equal(lps_img.affine, affine)
+        np.testing.assert_array_equal(np.asanyarray(lps_img.dataobj), data)
+
+    @pytest.mark.parametrize("code", ["RA", "RASS", "RLS", "XYZ", 3])
+    def test_invalid_orientation(self, lps_img, code):
+        with pytest.raises(ValueError):
+            cltimg.reorient_image(lps_img, orientation=code)
+
+    def test_invalid_inputs(self, tmp_path):
+        with pytest.raises(ValueError):
+            cltimg.reorient_image(str(tmp_path / "missing.nii.gz"))
+        with pytest.raises(ValueError):
+            cltimg.reorient_image(np.zeros((3, 3, 3)))
+        with pytest.raises(ValueError):
+            cltimg.reorient_image(nib.Nifti1Image(np.zeros((3, 3)), np.eye(4)))
+
+
 class TestApplyMultiTransf:
     def test_unsupported_interpolation(self, brain_images, tmp_path):
         with pytest.raises(ValueError):
@@ -861,6 +1009,121 @@ class TestSpams:
         assert set(
             np.unique(cltimg.spams2maxprob(str(spam_file), vol_indexes=[0, 1]))
         ) <= {0, 1, 2}
+
+    def test_spams2maxprob_subset_keeps_first_volume(self, tmp_path):
+        # Volume 0 wins in the first block, volume 1 in the second and volume 2
+        # in the third. Selecting volumes 0 and 2 must keep label 1: the first
+        # volume used to be dropped, and its voxels went to another volume
+        spam = np.zeros((6, 2, 2, 3), dtype=np.float32)
+        spam[0:2, ..., 0] = 0.8
+        spam[0:2, ..., 2] = 0.1
+        spam[2:4, ..., 1] = 0.9
+        spam[2:4, ..., 0] = 0.2
+        spam[4:6, ..., 2] = 0.7
+        spam_file = tmp_path / "spam.nii.gz"
+        nib.save(nib.Nifti1Image(spam, np.eye(4)), spam_file)
+
+        maxprob = cltimg.spams2maxprob(str(spam_file), vol_indexes=[0, 2])
+        assert (maxprob[0:2] == 1).all()
+        assert (maxprob[2:4] == 1).all()
+        assert (maxprob[4:6] == 3).all()
+
+        np.testing.assert_array_equal(
+            cltimg.spams2maxprob(str(spam_file), vol_indexes=np.array([2, 0])),
+            maxprob,
+        )
+        np.testing.assert_array_equal(
+            cltimg.spams2maxprob(str(spam_file), vol_indexes="0, 2"), maxprob
+        )
+
+    def test_spams2maxprob_writes_lut_ignoring_table_indices(
+        self, parc_files, lut_file, tmp_path
+    ):
+        spam_file = tmp_path / "spam.nii.gz"
+        cltimg.create_spams(parc_files, str(spam_file), lut_table=lut_file)
+        # Same names and colors, but with indices unrelated to the volumes
+        ctab = tmp_path / "spam_ctab.lut"
+        colors = [(230, 25, 75), (60, 180, 75), (255, 225, 25), (0, 130, 200)]
+        ctab.write_text(
+            "".join(
+                f"{100 + 7 * i}  vol-{i}  {r} {g} {b} 0\n"
+                for i, (r, g, b) in enumerate(colors)
+            )
+        )
+        out = tmp_path / "maxprob.nii.gz"
+        cltimg.spams2maxprob(str(spam_file), maxp_name=str(out), lut_table=ctab)
+
+        written = cltcol.ColorTableLoader.load_colortable(tmp_path / "maxprob.lut")
+        assert written["index"] == [1, 2, 3, 4]
+        assert written["name"] == ["vol-0", "vol-1", "vol-2", "vol-3"]
+        assert [c.lower() for c in cltcol.harmonize_colors(written["color"])] == [
+            "#e6194b",
+            "#3cb44b",
+            "#ffe119",
+            "#0082c8",
+        ]
+        assert set(np.unique(nib.load(out).get_fdata())) <= set([0] + written["index"])
+
+    def test_spams2maxprob_tsv_output_with_dict_and_subset(
+        self, parc_files, lut_file, tmp_path
+    ):
+        spam_file = tmp_path / "spam.nii.gz"
+        cltimg.create_spams(parc_files, str(spam_file), lut_table=lut_file)
+        lut = {"index": [0, 0, 0, 0], "name": ["a", "b", "c", "d"]}
+        out_ctab = tmp_path / "custom.tsv"
+        cltimg.spams2maxprob(
+            str(spam_file),
+            vol_indexes=[1, 3],
+            lut_table=lut,
+            out_ctab=out_ctab,
+            ctab_format="tsv",
+        )
+        written = cltcol.ColorTableLoader.load_colortable(out_ctab)
+        assert written["index"] == [2, 4]
+        assert written["name"] == ["b", "d"]
+
+    def test_spams2maxprob_overwrite(self, parc_files, lut_file, tmp_path):
+        spam_file = tmp_path / "spam.nii.gz"
+        cltimg.create_spams(parc_files, str(spam_file), lut_table=lut_file)
+        out = tmp_path / "maxprob.nii.gz"
+        ctab = tmp_path / "maxprob.lut"
+
+        # An existing image is not replaced without overwrite=True
+        out.write_text("existing")
+        with pytest.raises(FileExistsError, match="maxprob.nii.gz"):
+            cltimg.spams2maxprob(str(spam_file), maxp_name=str(out))
+        assert out.read_text() == "existing"
+
+        # Neither is an existing color table, and the image is not written either
+        out.unlink()
+        ctab.write_text("existing")
+        with pytest.raises(FileExistsError, match="maxprob.lut"):
+            cltimg.spams2maxprob(str(spam_file), maxp_name=str(out), lut_table=lut_file)
+        assert not out.exists()
+        assert ctab.read_text() == "existing"
+
+        # A color table is only checked when one is written
+        cltimg.spams2maxprob(str(spam_file), maxp_name=str(out))
+        assert out.is_file()
+
+        cltimg.spams2maxprob(
+            str(spam_file), maxp_name=str(out), lut_table=lut_file, overwrite=True
+        )
+        assert nib.load(out).shape == (20, 20, 12)
+        written = cltcol.ColorTableLoader.load_colortable(ctab)
+        assert written["index"] == [1, 2, 3, 4]
+
+    def test_spams2maxprob_rejects_mismatched_colortable(
+        self, parc_files, lut_file, tmp_path
+    ):
+        spam_file = tmp_path / "spam.nii.gz"
+        cltimg.create_spams(parc_files, str(spam_file), lut_table=lut_file)
+        with pytest.raises(ValueError, match="4 volumes"):
+            cltimg.spams2maxprob(
+                str(spam_file), lut_table={"index": [1, 2, 3], "name": list("abc")}
+            )
+        with pytest.raises(ValueError, match="Unsupported ctab_format"):
+            cltimg.spams2maxprob(str(spam_file), lut_table=lut_file, ctab_format="xls")
 
 
 class TestSpamsFromVolume:
@@ -1090,6 +1353,66 @@ class TestRegionGrowing:
         strict = cltimg.region_growing(holed, mask, neighborhood="6", min_neighbors=4)
         assert (strict == 0).sum() >= (default == 0).sum()
         assert np.array_equal(strict[holed > 0], holed[holed > 0])
+
+    def test_float_mask_labels_every_voxel(self, data):
+        truth, holed, mask, gaps = data
+        # A mask read with get_fdata is float64
+        filled = cltimg.region_growing(holed, mask.astype(np.float64))
+        assert filled.dtype == holed.dtype
+        assert not ((filled == 0) & mask).any()
+        assert np.array_equal(filled[holed > 0], holed[holed > 0])
+
+    def test_thin_structures_are_labeled(self):
+        # A one-voxel-wide line has at most 2 labeled neighbors per voxel
+        parc = np.zeros((5, 5, 15), dtype=np.int16)
+        mask = np.zeros(parc.shape, dtype=bool)
+        mask[2, 2, :] = True
+        parc[2, 2, 0] = 3
+        filled = cltimg.region_growing(parc, mask)
+        assert np.all(filled[2, 2, :] == 3)
+
+    def test_labels_grow_at_the_same_speed(self):
+        # Two seeds at both ends of a line meet in the middle; a sequential
+        # scan would let the first seed sweep through the whole line
+        parc = np.zeros((3, 3, 11), dtype=np.int32)
+        mask = np.zeros(parc.shape, dtype=bool)
+        mask[1, 1, :] = True
+        parc[1, 1, 0] = 1
+        parc[1, 1, 10] = 2
+        filled = cltimg.region_growing(parc, mask, neighborhood="6")
+        # The middle voxel is a tie at the same distance: smallest label
+        assert filled[1, 1, :].tolist() == [1] * 6 + [2] * 5
+
+    def test_seeds_outside_the_mask_are_used_but_removed(self):
+        parc = np.zeros((5, 5, 5), dtype=np.int32)
+        mask = np.zeros(parc.shape, dtype=bool)
+        mask[1:4, 1:4, 2:4] = True
+        parc[1:4, 1:4, 1] = 7  # labeled slab just outside the mask
+        filled = cltimg.region_growing(parc, mask)
+        assert np.all(filled[mask] == 7)
+        assert not filled[~mask].any()
+
+    def test_unreachable_voxels_warn_and_stay_zero(self):
+        parc = np.zeros((10, 10, 10), dtype=np.int32)
+        mask = np.zeros(parc.shape, dtype=bool)
+        mask[1:4, 1:4, 1:4] = True
+        mask[6:9, 6:9, 6:9] = True  # component without any label
+        parc[2, 2, 2] = 5
+        with pytest.warns(UserWarning, match="27 voxels"):
+            filled = cltimg.region_growing(parc, mask)
+        assert np.all(filled[1:4, 1:4, 1:4] == 5)
+        assert not filled[6:9, 6:9, 6:9].any()
+
+    def test_invalid_inputs(self, data):
+        truth, holed, mask, gaps = data
+        with pytest.raises(ValueError, match="does not match"):
+            cltimg.region_growing(holed, mask[:-1])
+        with pytest.raises(ValueError, match="min_neighbors"):
+            cltimg.region_growing(holed, mask, neighborhood="6", min_neighbors=7)
+        with pytest.raises(ValueError, match="min_neighbors"):
+            cltimg.region_growing(holed, mask, min_neighbors=0)
+        with pytest.raises(ValueError, match="not supported"):
+            cltimg.region_growing(holed, mask, neighborhood="5")
 
 
 ######################################################################################################

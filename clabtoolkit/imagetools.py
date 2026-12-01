@@ -23,7 +23,6 @@ from scipy.ndimage import (
     gaussian_filter,
     label,
 )
-from scipy.spatial import distance
 from skimage import measure
 
 from . import bidstools as cltbids
@@ -623,6 +622,33 @@ def get_voxel_size(affine: np.ndarray):
 
 
 ####################################################################################################
+def get_orientation(affine: np.ndarray) -> str:
+    """
+    Get the orientation code of the voxel axes from an affine matrix.
+
+    Parameters
+    ----------
+    affine : np.ndarray
+        4x4 affine transformation matrix.
+
+    Returns
+    -------
+    str
+        Three-letter orientation code (e.g. 'RAS', 'LAS', 'LPI'). Each letter is
+        the anatomical direction towards which the corresponding voxel axis
+        increases.
+
+    Examples
+    --------
+    >>> img = nib.load('image.nii.gz')
+    >>> get_orientation(img.affine)
+    'LAS'
+    """
+
+    return "".join(nib.aff2axcodes(affine))
+
+
+####################################################################################################
 def get_voxel_volume(affine: np.ndarray) -> float:
     """
     Compute voxel volume from an affine matrix.
@@ -919,7 +945,8 @@ def crop_image_from_mask(
             raise ValueError(f"The mask file does not exist: {mask}")
         else:
             mask = nib.load(mask)
-            mask_data = mask.get_fdata()
+            # Stored dtype (e.g. int16 labels) instead of a float64 copy
+            mask_data = np.asanyarray(mask.dataobj)
     elif isinstance(mask, np.ndarray):
         mask_data = mask
     else:
@@ -937,23 +964,17 @@ def crop_image_from_mask(
     if not os.path.exists(out_pth):
         Path(out_pth).mkdir(parents=True, exist_ok=True)
 
-    # Loading both images
+    # Loading the image lazily: only the cropped block is ever read into memory
     img1 = nib.load(in_image)  # Original MRI image
 
-    # Get data and affine matrices
-    img1_affine = img1.affine
-
-    # Get the destination shape
-    img1_data = img1.get_fdata()
-
     # The mask's spatial dimensions must match the image's - otherwise the
-    # multiplication below either raises an opaque broadcasting error or,
-    # worse, silently produces a wrong-sized/garbage result if the shapes
-    # happen to be broadcastable.
-    if mask_data.shape[:3] != img1_data.shape[:3]:
+    # masking below either raises an opaque broadcasting error or, worse,
+    # silently produces a wrong-sized/garbage result if the shapes happen to be
+    # broadcastable.
+    if mask_data.shape[:3] != img1.shape[:3]:
         raise ValueError(
             f"Mask spatial shape {mask_data.shape[:3]} does not match "
-            f"image spatial shape {img1_data.shape[:3]}."
+            f"image spatial shape {img1.shape[:3]}."
         )
 
     # Finding the minimum and maximum indexes for the mask
@@ -971,29 +992,30 @@ def crop_image_from_mask(
     # Minimum and maximum indexes for Z axis
     k_start = np.min(tmp_var[:, 2])
     k_end = np.max(tmp_var[:, 2])
+    del tmp_var
 
-    # If img1_data is a 4D array we need to multiply it by the mask in the last dimension only. If not, we multiply it by the mask
-    # Applying the mask
-    if len(img1_data.shape) == 4:
-        masked_data = img1_data * tmask[..., np.newaxis]
+    # Crop first, then mask: the full-size image is never loaded or multiplied.
+    # The end indexes are inclusive, so +1 keeps the last slice of the mask.
+    # SpatialImage.slicer also updates the affine so the crop keeps its
+    # position in mm.
+    crop_slices = (
+        slice(i_start, i_end + 1),
+        slice(j_start, j_end + 1),
+        slice(k_start, k_end + 1),
+    )
+    cropped_ref = img1.slicer[crop_slices]
+    cropped_data = cropped_ref.get_fdata()
+    cropped_mask = tmask[crop_slices]
+
+    # If the image is 4D the mask is applied to every volume. Not in place:
+    # get_fdata may return a read-only buffer for float64 images.
+    if cropped_data.ndim == 4:
+        cropped_data = cropped_data * cropped_mask[..., np.newaxis]
     else:
-        masked_data = img1_data * tmask
-
-    # Creating a new Nifti image with the same affine and header as img1
-    array_img = nib.Nifti1Image(masked_data, img1_affine)
-
-    # Cropping the masked data
-    # The end indexes are inclusive, so +1 keeps the last slice of the mask
-    if len(img1_data.shape) == 4:
-        cropped_img = array_img.slicer[
-            i_start : i_end + 1, j_start : j_end + 1, k_start : k_end + 1, :
-        ]
-    else:
-        cropped_img = array_img.slicer[
-            i_start : i_end + 1, j_start : j_end + 1, k_start : k_end + 1
-        ]
+        cropped_data = cropped_data * cropped_mask
 
     # Saving the cropped image
+    cropped_img = nib.Nifti1Image(cropped_data, cropped_ref.affine)
     nib.save(cropped_img, out_image)
 
     return out_image
@@ -1046,80 +1068,30 @@ def cropped_to_native(in_image: str, native_image: str, out_image: str) -> str:
     if not os.path.exists(out_pth):
         Path(out_pth).mkdir(parents=True, exist_ok=True)
 
-    # Loading both images
+    # Loading both images lazily. Only the native image's shape and affine are
+    # needed, so its voxels are never read. keep_file_open=True lets a 4D .nii.gz
+    # be streamed volume by volume with a single decompression pass.
     img1 = nib.load(native_image)  # Original MRI image
-    img2 = nib.load(in_image)  # Cropped image
+    img2 = nib.load(in_image, keep_file_open=True)  # Cropped image
 
-    # Get data and affine matrices
+    # Get the affine matrices and the destination shape
     img1_affine = img1.affine
     img2_affine = img2.affine
+    native_shape = tuple(img1.shape[:3])
+    img2_shape = img2.shape
 
-    # Get the destination shape
-    img1_data = img1.get_fdata()
-    img1_shape = img1_data.shape
-
-    # Get data from IM2
-    img2_data = img2.get_fdata()
-    img2_shape = img2_data.shape
+    if len(img2_shape) not in (3, 4):
+        raise ValueError(
+            f"'{in_image}' must be a 3D or 4D image, got {len(img2_shape)}D."
+        )
 
     # Multiply the inverse of the affine matrix of img1 by the affine matrix of img2
     affine_mult = np.linalg.inv(img1_affine) @ img2_affine
 
-    # If the img2 is a 4D add the forth dimension to the shape of the img1
-    if len(img2_shape) == 4:
-        img1_shape = (img1_shape[0], img1_shape[1], img1_shape[2], img2_shape[3])
-
-        # Create an empty array with the same dimensions as IM1
-        new_data = np.zeros(img1_shape, dtype=img2_data.dtype)
-
-        for vol in range(img2_data.shape[-1]):
-            # Find the coordinates in voxels of the voxels different from 0 on the img2
-            indices = np.argwhere(img2_data[..., vol] != 0)
-
-            # Apply the affine transformation to the coordinates of the voxels different from 0 on img2
-            new_coords = np.round(
-                affine_mult
-                @ np.concatenate((indices.T, np.ones((1, indices.shape[0]))), axis=0)
-            ).astype(int)
-
-            # Guard against transformed coordinates that fall outside img1's
-            # bounds - without this, mismatched affines/FOVs either raise a
-            # raw IndexError or, with negative indices, silently wrap around
-            # and corrupt the output.
-            in_bounds = (
-                (new_coords[0] >= 0)
-                & (new_coords[0] < img1_shape[0])
-                & (new_coords[1] >= 0)
-                & (new_coords[1] < img1_shape[1])
-                & (new_coords[2] >= 0)
-                & (new_coords[2] < img1_shape[2])
-            )
-            n_dropped = int(np.size(in_bounds) - np.sum(in_bounds))
-            if n_dropped > 0:
-                warnings.warn(
-                    f"{n_dropped} voxel(s) in volume {vol} mapped outside the "
-                    f"native image bounds and were dropped. Check that "
-                    f"'{in_image}' and '{native_image}' share a consistent "
-                    f"field of view.",
-                    stacklevel=2,
-                )
-
-            # Fill the new image with the values of the voxels different from 0 on img2
-            new_data[
-                new_coords[0, in_bounds],
-                new_coords[1, in_bounds],
-                new_coords[2, in_bounds],
-                vol,
-            ] = img2_data[
-                indices[in_bounds, 0], indices[in_bounds, 1], indices[in_bounds, 2], vol
-            ]
-
-    elif len(img2_shape) == 3:
-        # Create an empty array with the same dimensions as IM1
-        new_data = np.zeros(img1_shape, dtype=img2_data.dtype)
-
+    def _paste_nonzero(src: np.ndarray, dst: np.ndarray, vol_msg: str) -> None:
+        """Copy the non-zero voxels of the 3D ``src`` into the 3D ``dst``."""
         # Find the coordinates in voxels of the voxels different from 0 on the img2
-        indices = np.argwhere(img2_data != 0)
+        indices = np.argwhere(src != 0)
 
         # Apply the affine transformation to the coordinates of the voxels different from 0 on img2
         new_coords = np.round(
@@ -1127,41 +1099,230 @@ def cropped_to_native(in_image: str, native_image: str, out_image: str) -> str:
             @ np.concatenate((indices.T, np.ones((1, indices.shape[0]))), axis=0)
         ).astype(int)
 
-        # Guard against transformed coordinates that fall outside img1's bounds
+        # Guard against transformed coordinates that fall outside img1's
+        # bounds - without this, mismatched affines/FOVs either raise a
+        # raw IndexError or, with negative indices, silently wrap around
+        # and corrupt the output.
         in_bounds = (
             (new_coords[0] >= 0)
-            & (new_coords[0] < img1_shape[0])
+            & (new_coords[0] < native_shape[0])
             & (new_coords[1] >= 0)
-            & (new_coords[1] < img1_shape[1])
+            & (new_coords[1] < native_shape[1])
             & (new_coords[2] >= 0)
-            & (new_coords[2] < img1_shape[2])
+            & (new_coords[2] < native_shape[2])
         )
         n_dropped = int(np.size(in_bounds) - np.sum(in_bounds))
         if n_dropped > 0:
             warnings.warn(
-                f"{n_dropped} voxel(s) mapped outside the native image bounds "
-                f"and were dropped. Check that '{in_image}' and "
+                f"{n_dropped} voxel(s){vol_msg} mapped outside the native image "
+                f"bounds and were dropped. Check that '{in_image}' and "
                 f"'{native_image}' share a consistent field of view.",
-                stacklevel=2,
+                stacklevel=3,
             )
 
         # Fill the new image with the values of the voxels different from 0 on img2
-        new_data[
+        dst[
             new_coords[0, in_bounds], new_coords[1, in_bounds], new_coords[2, in_bounds]
-        ] = img2_data[
-            indices[in_bounds, 0], indices[in_bounds, 1], indices[in_bounds, 2]
-        ]
+        ] = src[indices[in_bounds, 0], indices[in_bounds, 1], indices[in_bounds, 2]]
+
+    # The data are read in their stored type (e.g. int16 labels, float32
+    # probabilities) rather than as float64, which halves or quarters the size of
+    # the native-space output array.
+    if len(img2_shape) == 4:
+        n_vols = img2_shape[3]
+        new_data = None
+        for vol in range(n_vols):
+            vol_data = np.asanyarray(img2.dataobj[..., vol])
+            if new_data is None:
+                # Create an empty array with the same dimensions as IM1
+                new_data = np.zeros(native_shape + (n_vols,), dtype=vol_data.dtype)
+
+            # new_data[..., vol] is a view, so pasting into it fills new_data
+            _paste_nonzero(vol_data, new_data[..., vol], f" in volume {vol}")
+            del vol_data
 
     else:
-        raise ValueError(
-            f"'{in_image}' must be a 3D or 4D image, got {len(img2_shape)}D."
-        )
+        img2_data = np.asanyarray(img2.dataobj)
+
+        # Create an empty array with the same dimensions as IM1
+        new_data = np.zeros(native_shape, dtype=img2_data.dtype)
+        _paste_nonzero(img2_data, new_data, "")
+        del img2_data
+
+    # Release the input file handle (kept open for streaming) before writing,
+    # since callers may write the output over the input file.
+    del img2
 
     # Create a new Nifti image with the same affine and header as IM1
     new_img2 = nib.Nifti1Image(new_data, affine=img1_affine, header=img1.header)
 
     # Save the new image
     nib.save(new_img2, out_image)
+
+    return out_image
+
+
+####################################################################################################
+def reorient_image(
+    in_image: str | Path | nib.spatialimages.SpatialImage,
+    out_image: str | Path = None,
+    orientation: str = "RAS",
+    overwrite: bool = False,
+) -> str | nib.spatialimages.SpatialImage:
+    """
+    Reorient an image to a given voxel orientation without resampling.
+
+    The voxel array is only permuted and flipped (no interpolation), and the
+    affine is updated accordingly, so the world coordinates of every voxel are
+    preserved and the result overlays exactly on the input. For NIfTI images the
+    stored values, the data type and the intensity scaling (scl_slope and
+    scl_inter) are carried over unchanged, and the qform and the sform are
+    reoriented independently.
+
+    Parameters
+    ----------
+    in_image : str, Path or nibabel image
+        Path to the input image, or an already loaded nibabel image.
+
+    out_image : str or Path, optional
+        Path for the reoriented image. If None, nothing is saved and the
+        reoriented image object is returned. Default is None.
+
+    orientation : str, optional
+        Three-letter target orientation code, with one letter from each of the
+        pairs L/R, A/P and S/I (e.g. 'RAS', 'LAS', 'LPI'). Each letter is the
+        direction towards which the corresponding voxel axis increases.
+        Default is 'RAS' (nibabel, FreeSurfer and MNI convention). Use 'LAS' for
+        the FSL standard orientation (as fslreorient2std on MNI-like images).
+
+    Returns
+    -------
+    str or nibabel image
+        Path to the saved image if ``out_image`` is given, otherwise the
+        reoriented nibabel image.
+
+    Raises
+    ------
+    ValueError
+        If the input file does not exist, the image has fewer than three
+        dimensions, or the orientation code is not valid.
+
+    Notes
+    -----
+    For oblique acquisitions the voxel axes are matched to the closest
+    anatomical directions; the image stays oblique because it is not resampled.
+
+    Examples
+    --------
+    >>> # Reorient to RAS and save
+    >>> output = reorient_image('image.nii.gz', 'image_ras.nii.gz')
+    >>>
+    >>> # FSL-style orientation, working with image objects
+    >>> las_img = reorient_image(nib.load('image.nii.gz'), orientation='LAS')
+    >>> get_orientation(las_img.affine)
+    'LAS'
+    """
+
+    # Checking the orientation code
+    if not isinstance(orientation, str):
+        raise ValueError("The 'orientation' parameter must be a string, e.g. 'RAS'.")
+
+    target = tuple(orientation.upper())
+    axis_pairs = ({"L", "R"}, {"A", "P"}, {"S", "I"})
+    if len(target) != 3 or any(
+        sum(code in pair for code in target) != 1 for pair in axis_pairs
+    ):
+        raise ValueError(
+            f"Invalid orientation code '{orientation}'. It must have three letters, "
+            "one from each of the pairs L/R, A/P and S/I (e.g. 'RAS', 'LPI')."
+        )
+
+    # Loading the image
+    if isinstance(in_image, (str, Path)):
+        if not os.path.exists(in_image):
+            raise ValueError(f"The image file does not exist: {in_image}")
+        img = nib.load(str(in_image))
+    elif isinstance(in_image, nib.spatialimages.SpatialImage):
+        img = in_image
+    else:
+        raise ValueError(
+            "The 'in_image' parameter must be a path or a nibabel image object."
+        )
+
+    if len(img.shape) < 3:
+        raise ValueError(
+            f"The image must have at least 3 dimensions, got {len(img.shape)}D."
+        )
+
+    # Transformation between the current and the target orientations
+    src_ornt = nib.orientations.io_orientation(img.affine)
+    dst_ornt = nib.orientations.axcodes2ornt(target)
+    xfm = nib.orientations.ornt_transform(src_ornt, dst_ornt)
+
+    if not isinstance(img, nib.Nifti1Image):
+        # Other formats (e.g. MGH): no stored scaling or qform/sform to preserve
+        out = img.as_reoriented(xfm)
+    else:
+        hdr_in = img.header
+
+        # Work on the stored values so they are not re-quantized: the original
+        # scl_slope / scl_inter are carried over unchanged (bit-exact).
+        if nib.is_proxy(img.dataobj) and hasattr(img.dataobj, "get_unscaled"):
+            raw = np.asanyarray(img.dataobj.get_unscaled())
+            # The scaling lives in the proxy: nibabel clears it from the
+            # header of a loaded image
+            slope, inter = img.dataobj.slope, img.dataobj.inter
+        else:
+            raw = np.asanyarray(img.dataobj)
+            slope, inter = None, None
+        scaled = slope is not None and (slope != 1 or (inter or 0) != 0)
+
+        # as_reoriented updates data, affine and dim_info consistently
+        raw_img = img.__class__(raw, img.affine, hdr_in.copy())
+        out = raw_img.as_reoriented(xfm)
+        out.set_data_dtype(img.get_data_dtype())
+
+        # Reorient the qform and the sform independently, keeping their codes.
+        # A transform that is not set takes the reoriented affine with code 1,
+        # so that the orientation is not lost.
+        reorient_aff = nib.orientations.inv_ornt_aff(xfm, img.shape[:3])
+        for getter, setter, code_key in (
+            (img.get_qform, out.set_qform, "qform_code"),
+            (img.get_sform, out.set_sform, "sform_code"),
+        ):
+            code = int(hdr_in[code_key])
+            if code > 0:
+                setter(getter() @ reorient_aff, code)
+            else:
+                setter(out.affine, 1)
+
+        # Carry the exact original voxel sizes through the axis permutation
+        zooms = np.array(hdr_in.get_zooms(), dtype=float)
+        zooms[:3] = zooms[:3][np.argsort(xfm[:, 0])]
+        out.header.set_zooms(zooms)
+
+        if scaled:
+            # The array holds the stored values: the scaling in the header is
+            # applied when the image is read back.
+            out.header.set_slope_inter(slope, inter)
+            if out_image is None:
+                # Round trip through memory so the returned object applies it
+                out = out.__class__.from_bytes(out.to_bytes())
+
+    if out_image is None:
+        return out
+
+    # Create the output directory if it does not exist
+    out_image = str(out_image)
+    out_pth = os.path.dirname(out_image)
+    if out_pth and not os.path.exists(out_pth):
+        Path(out_pth).mkdir(parents=True, exist_ok=True)
+    elif os.path.exists(out_image) and not overwrite:
+        raise FileExistsError(
+            f"Output image {out_image} already exists and overwrite is set to False."
+        )
+
+    nib.save(out, out_image)
 
     return out_image
 
@@ -1929,13 +2090,19 @@ def spams2maxprob(
     prob_thresh: float = 0.05,
     vol_indexes: np.ndarray | list | str = None,
     maxp_name: str = None,
+    lut_table: str | Path | dict = None,
+    out_ctab: str | Path = None,
+    ctab_format: str = "lut",
+    overwrite: bool = False,
 ):
     """
     Convert SPAM probability maps to maximum probability parcellation.
 
     Transforms 4D spatial probability maps into discrete 3D parcellation by
     selecting the most probable label at each voxel, with optional thresholding
-    and volume selection.
+    and volume selection. Optionally, a color table describing the SPAM volumes
+    can be supplied to write a matching color table for the maximum probability
+    image.
 
     Parameters
     ----------
@@ -1954,11 +2121,53 @@ def spams2maxprob(
         Output file path for maximum probability image. If None, returns
         array without saving. Default is None.
 
+    lut_table : str, Path or dict, optional
+        Color table describing the SPAM volumes, in any format accepted by
+        ``ColorTableLoader`` (FreeSurfer LUT, TSV, or a dictionary with at
+        least an 'index' key). It must contain exactly one entry per SPAM
+        volume, in volume order: the n-th entry gives the name, color and
+        opacity of the n-th volume. The indices stored in the table are
+        ignored; the volume position is used instead. Default is None.
+
+    out_ctab : str or Path, optional
+        Output path for the color table of the maximum probability image.
+        Only used if ``lut_table`` is given. If None and ``maxp_name`` is
+        given, the table is written next to the image, with the same base
+        name and a '.tsv' (for 'tsv' and 'nilearn') or '.lut' extension. If
+        both ``out_ctab`` and ``maxp_name`` are None, no table is written.
+        Default is None.
+
+    ctab_format : str, optional
+        Format of the output color table: 'lut', 'tsv', 'fsl' or 'nilearn'.
+        Default is 'lut'.
+
+    overwrite : bool, optional
+        If True, replace the maximum probability image and its color table if
+        they already exist. If False, an existing output raises a
+        ``FileExistsError`` before any volume is read. Default is False.
+
     Returns
     -------
     str or np.ndarray
         Output file path if maxp_name provided, otherwise numpy array
         with maximum probability labels.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the SPAM image does not exist.
+
+    FileExistsError
+        If ``maxp_name`` or the output color table already exists and
+        ``overwrite`` is False.
+
+    ValueError
+        If the SPAM image is not 4D, if the number of entries in ``lut_table``
+        differs from the number of SPAM volumes, or if ``ctab_format`` is not
+        supported.
+
+    IndexError
+        If ``vol_indexes`` contains indices outside the SPAM volume range.
 
     Notes
     -----
@@ -1971,6 +2180,11 @@ def spams2maxprob(
 
     Useful for converting probabilistic atlases to discrete parcellations
     for analysis requiring discrete labels.
+
+    The label of volume ``i`` (0-based) in the maximum probability image is
+    ``i + 1``, so the output color table assigns index ``i + 1`` to the
+    ``i``-th entry of ``lut_table``. When ``vol_indexes`` is given, only the
+    selected volumes are written to the output color table.
 
     Examples
     --------
@@ -1989,6 +2203,14 @@ def spams2maxprob(
     ...     prob_thresh=0.2
     ... )
     >>> print(f"Max label: {maxprob_array.max()}")
+    >>>
+    >>> # Name and color the volumes, writing 'AAL_discrete.tsv' alongside
+    >>> maxprob_file = spams2maxprob(
+    ...     'AAL_SPAM.nii.gz',
+    ...     maxp_name='AAL_discrete.nii.gz',
+    ...     lut_table='AAL_SPAM.lut',
+    ...     ctab_format='tsv'
+    ... )
     """
 
     # Check if the spam_image exists
@@ -1998,37 +2220,107 @@ def spams2maxprob(
     if not os.path.exists(spam_image):
         raise FileNotFoundError(f"SPAM image file not found: {spam_image}")
 
-    # Load the SPAM image using nibabel
-    spam_img = nib.load(spam_image)
+    # Load the SPAM image lazily. The 4D array is never materialised: the volumes
+    # are streamed one at a time while a running (max probability, label) pair is
+    # kept, so peak memory is a few 3D volumes instead of the whole 4D array in
+    # float64. keep_file_open=True matters for .nii.gz files: reading the volumes
+    # in ascending order then only seeks forward in the gzip stream, so the file
+    # is decompressed once rather than once per volume.
+    spam_img = nib.load(spam_image, keep_file_open=True)
     affine = spam_img.affine
-    spam_vol = spam_img.get_fdata()
 
-    # Apply probability threshold and clamp values between 0 and 1
-    spam_vol[spam_vol < prob_thresh] = 0
-    spam_vol[spam_vol > 1] = 1
+    if len(spam_img.shape) != 4:
+        raise ValueError(
+            f"The SPAM image must be 4D, got shape {spam_img.shape}: {spam_image}"
+        )
+    n_vols = spam_img.shape[3]
 
     if vol_indexes is not None:
-        vol_indexes = cltmisc.build_indices(vol_indexes)
-        vol_indexes = np.array(vol_indexes)
+        # nonzeros=False: 0 is the first volume here, not a background label
+        vol_indexes = cltmisc.build_indices(vol_indexes, nonzeros=False)
+        vols2use = sorted({int(v) for v in vol_indexes})
+        if vols2use and (vols2use[0] < 0 or vols2use[-1] >= n_vols):
+            raise IndexError(
+                f"vol_indexes must be in [0, {n_vols - 1}] for {spam_image}, "
+                f"got {vols2use}"
+            )
+    else:
+        vols2use = range(n_vols)
 
-        # I want to find the complementary indexes to vol_indexes
-        all_indexes = np.arange(0, spam_vol.shape[3])
-        set1 = set(all_indexes)
-        set2 = set(vol_indexes)
+    # Load and validate the color table before the (expensive) volume loop
+    ctab = None
+    if lut_table is not None:
+        supported_formats = ("lut", "tsv", "fsl", "nilearn")
+        ctab_format = str(ctab_format).lower()
+        if ctab_format not in supported_formats:
+            raise ValueError(
+                f"Unsupported ctab_format: {ctab_format}. "
+                f"Supported formats are {supported_formats}."
+            )
 
-        # Find the symmetric difference
-        diff_elements = set1.symmetric_difference(set2)
+        ctab = cltcol.ColorTableLoader(lut_table)
+        if len(ctab.name) != n_vols:
+            raise ValueError(
+                f"The color table has {len(ctab.name)} entries but the SPAM image "
+                f"has {n_vols} volumes: {spam_image}"
+            )
 
-        # Convert the result back to a NumPy array if needed
-        diff_array = np.array(list(diff_elements), dtype=int)
+        if out_ctab is None and maxp_name is not None:
+            maxp_path = str(maxp_name)
+            for ext in (".nii.gz", ".nii"):
+                if maxp_path.endswith(ext):
+                    maxp_path = maxp_path[: -len(ext)]
+                    break
+            ctab_ext = ".tsv" if ctab_format in ("tsv", "nilearn") else ".lut"
+            out_ctab = maxp_path + ctab_ext
 
-        diff_array = np.array(list(diff_elements), dtype=int)
-        spam_vol[:, :, :, diff_array] = 0
-        # array_data = np.delete(spam_vol, diff_array, 3)
+    # Refuse to replace existing outputs before the (expensive) volume loop
+    if not overwrite:
+        outputs = [maxp_name]
+        if ctab is not None:
+            outputs.append(out_ctab)
+        for out_file in outputs:
+            if out_file is not None and os.path.exists(out_file):
+                raise FileExistsError(
+                    f"Output file {out_file} already exists. "
+                    "Use 'overwrite=True' to replace it."
+                )
 
-    ind = np.where(np.sum(spam_vol, axis=3) == 0)
-    maxprob_thl = spam_vol.argmax(axis=3) + 1
-    maxprob_thl[ind] = 0
+    max_prob = np.zeros(spam_img.shape[:3], dtype=np.float32)
+    maxprob_thl = np.zeros(spam_img.shape[:3], dtype=np.int32)
+
+    for vol in vols2use:
+        # np.array (not asarray): the proxy may hand back a read-only buffer
+        prob = np.array(spam_img.dataobj[..., vol], dtype=np.float32)
+
+        # Apply probability threshold and clamp values between 0 and 1
+        prob[prob < prob_thresh] = 0
+        np.minimum(prob, 1, out=prob)
+
+        # Strict '>' keeps the first maximum on ties, matching np.argmax. Voxels
+        # where every selected volume is 0 are never updated and stay background.
+        winners = prob > max_prob
+        max_prob[winners] = prob[winners]
+        maxprob_thl[winners] = vol + 1
+        del prob, winners
+
+    del max_prob
+
+    if ctab is not None and out_ctab is not None:
+        # The table indices are ignored: volume i gets the label i + 1, which is
+        # the value it takes in the maximum probability image
+        vols2use = list(vols2use)
+        colors = cltcol.harmonize_colors(ctab.color, output_format="hex")
+        maxp_ctab = cltcol.ColorTableLoader(
+            {
+                "index": [vol + 1 for vol in vols2use],
+                "name": [ctab.name[vol] for vol in vols2use],
+                "color": [colors[vol] for vol in vols2use],
+                "opacity": [ctab.opacity[vol] for vol in vols2use],
+                "headerlines": [],
+            }
+        )
+        maxp_ctab.export(out_ctab, out_format=ctab_format, overwrite=True)
 
     if maxp_name is not None:
         # Save the image
@@ -3327,14 +3619,15 @@ def region_growing(
     iparc: np.ndarray,
     mask: np.ndarray | np.bool_,
     neighborhood: str = "26",
-    min_neighbors: int = 6,
+    min_neighbors: int = 1,
 ) -> np.ndarray:
     """
     Fill gaps in parcellation using region growing algorithm.
 
-    Labels unlabeled voxels within the mask by assigning the most frequent
-    label among their labeled neighbors, iteratively until convergence or
-    no more voxels can be labeled.
+    Labels the unlabeled voxels of the mask with the labels of the
+    parcellation, growing the labels from the labeled voxels outwards, one
+    layer of voxels at a time, until every voxel of the mask that can be
+    reached from a labeled voxel is labeled.
 
     Parameters
     ----------
@@ -3342,40 +3635,59 @@ def region_growing(
         3D parcellation array with labeled (>0) and unlabeled (0) voxels.
 
     mask : np.ndarray or bool array
-        3D binary mask defining the region where growing should occur.
+        3D mask defining the region to label. Any non-zero value is part of
+        the mask, so boolean, integer and float arrays (such as the output of
+        ``nibabel``'s ``get_fdata``) can be given. Must have the shape of
+        ``iparc``.
 
     neighborhood : str, optional
-        Neighborhood connectivity: '6', '18', or '26' for 3D. Default is '26'.
+        Neighborhood connectivity: '6', '12', '18' or '26'. It defines the
+        neighbors that are counted and that vote for the label.
+        Default is '26'.
 
     min_neighbors : int, optional
-        Minimum number of labeled neighbors required for a voxel to be
-        assigned a label. Voxels that never reach this threshold (e.g.
-        thin spurs poking into a neighboring region, or corners with
-        sparse support) are left unlabeled (0) instead of being grown.
-        Raise this value to make growing more conservative and prevent
-        thin "fingers" from leaking into adjacent structures. Default is 6.
+        Minimum number of labeled neighbors an unlabeled voxel needs to be
+        labeled in an iteration. With the default of 1, every voxel of the
+        mask that is connected to a labeled voxel is labeled. Higher values
+        make the growing more conservative (thin spurs poking into a
+        neighboring region need more support), but voxels that never reach
+        the threshold are left unlabeled (0). Must be between 1 and the size
+        of the neighborhood. Default is 1.
 
     Returns
     -------
     np.ndarray
-        Updated parcellation array with gaps filled, masked to input mask.
-        Voxels inside the mask that never reached `min_neighbors` labeled
-        neighbors remain 0.
+        Parcellation with the same shape and type as ``iparc``, with the gaps
+        of the mask filled and every voxel outside the mask set to 0.
+
+    Raises
+    ------
+    ValueError
+        If ``iparc`` is not 3D, if ``mask`` does not have its shape, if
+        ``neighborhood`` is not supported or if ``min_neighbors`` is out of
+        range.
+
+    Warns
+    -----
+    UserWarning
+        If some voxels of the mask could not be labeled: they are not
+        connected to any labeled voxel or never reach ``min_neighbors``.
 
     Notes
     -----
     The algorithm works iteratively:
 
-    1. Identifies unlabeled voxels with at least `min_neighbors` labeled
-       neighbors.
-    2. For each candidate voxel, finds most frequent label among neighbors.
-    3. In case of ties, selects label from spatially closest neighbor.
-    4. Repeats until no more voxels can be labeled or convergence.
+    1. Finds the front: the unlabeled voxels of the mask with at least
+       `min_neighbors` labeled neighbors.
+    2. Gives each voxel of the front the most frequent label among its
+       labeled neighbors. Ties go to the label of the closest neighbor
+       (face, then edge, then corner) and then to the smallest label.
+    3. Labels the whole front at once, so the labels grow one layer per
+       iteration at the same speed in every direction, and repeats until
+       the front is empty.
 
-    Because the candidate-selection criterion and the assignment criterion
-    both use `min_neighbors`, the algorithm is guaranteed to terminate:
-    once no remaining candidate meets the threshold, the loop stops and
-    those voxels stay at 0.
+    Labeled voxels outside the mask also act as seeds for the voxels of the
+    mask next to them. The input parcellation is not modified.
 
     Particularly useful for:
 
@@ -3385,124 +3697,133 @@ def region_growing(
 
     Examples
     --------
-    >>> # Fill gaps in parcellation, conservative (avoids thin leaks)
-    >>> filled_parc = region_growing(parcellation_array, brain_mask, min_neighbors=9)
+    >>> # Label every voxel of a brain mask from a partial parcellation
+    >>> filled_parc = region_growing(parcellation_array, brain_mask)
     >>> print(f"Filled {np.sum(filled_parc > 0) - np.sum(parcellation_array > 0)} voxels")
     >>>
-    >>> # Use 6-connectivity for more conservative growing
+    >>> # Mask read with nibabel (float values) and conservative growing
+    >>> mask = nib.load('mask.nii.gz').get_fdata()
     >>> conservative_fill = region_growing(
     ...     incomplete_labels,
-    ...     region_mask,
+    ...     mask,
     ...     neighborhood='6',
-    ...     min_neighbors=4,
+    ...     min_neighbors=2,
     ... )
     """
 
+    iparc = np.asarray(iparc)
+    if iparc.ndim != 3:
+        raise ValueError(f"iparc must be a 3D array, got shape {iparc.shape}")
+
+    # Any non-zero value is part of the mask (get_fdata returns floats)
+    mask = np.asarray(mask) != 0
+    if mask.shape != iparc.shape:
+        raise ValueError(
+            f"The mask shape {mask.shape} does not match the parcellation shape "
+            f"{iparc.shape}"
+        )
+
+    # Offsets of the neighbors and their distances to the center voxel
+    offsets = get_vox_neighbors(
+        coord=np.zeros(3, dtype=int), neighborhood=neighborhood, dims="3"
+    )
+    n_neigh = len(offsets)
+    if not 1 <= min_neighbors <= n_neigh:
+        raise ValueError(
+            f"min_neighbors must be between 1 and {n_neigh} for a "
+            f"{neighborhood}-neighborhood, got {min_neighbors}"
+        )
+    off_dist = np.linalg.norm(offsets, axis=1)
+
+    kernel = np.zeros((3, 3, 3), dtype=np.uint8)
+    kernel[tuple((offsets + 1).T)] = 1
+    # The kernel is used with correlate semantics; flip it for convolve so
+    # asymmetric neighborhoods ('12') count the right voxels
+    kernel = kernel[::-1, ::-1, ::-1]
+
     # Work on a copy so the caller's parcellation is not modified
-    iparc = iparc.copy()
+    out = iparc.copy()
 
-    # Create a binary array where labeled voxels are marked as 1
-    binary_labels = (iparc > 0).astype(int)
+    if not mask.any():
+        return np.zeros_like(out)
 
-    # Convolve with the kernel to count labeled neighbors for each voxel
-    kernel = np.array(
-        [
-            [[1, 1, 1], [1, 1, 1], [1, 1, 1]],
-            [[1, 1, 1], [1, 0, 1], [1, 1, 1]],
-            [[1, 1, 1], [1, 1, 1], [1, 1, 1]],
-        ]
-    )
-    labeled_neighbor_count = convolve(binary_labels, kernel, mode="constant", cval=0)
+    # Restrict the work to the bounding box of the mask plus one voxel, the
+    # only labels that can reach it
+    nz = np.argwhere(mask)
+    lo = np.maximum(nz.min(axis=0) - 1, 0)
+    hi = np.minimum(nz.max(axis=0) + 2, mask.shape)
+    del nz
+    box = tuple(slice(a, b) for a, b in zip(lo, hi, strict=True))
+    sub = out[box]  # view: labels written here go to out
+    sub_mask = mask[box]
+    sub_shape = np.array(sub.shape)
 
-    # Candidate voxels must have at least `min_neighbors` labeled neighbors.
-    # Using the same threshold here and at assignment time guarantees the
-    # while-loop below actually converges instead of stalling on voxels
-    # that can never be assigned.
-    mask_with_labeled_neighbors = (labeled_neighbor_count >= min_neighbors) & (
-        iparc == 0
-    )
-    ind = np.argwhere(
-        (mask_with_labeled_neighbors != 0) & (binary_labels == 0) & (mask)
-    )
-    ind_orig = ind.copy() * 0
+    labeled = sub > 0
 
-    # Loop until no more voxels could be labeled or all the voxels are labeled
-    while (len(ind) > 0) & (not np.array_equal(ind, ind_orig)):
-        ind_orig = ind.copy()
-        # Process each unlabeled voxel
-        for coord in ind:
-            x, y, z = coord
+    while True:
+        unlabeled = sub_mask & ~labeled
+        if not unlabeled.any():
+            break
 
-            # Detecting the neighbors
-            neighbors = get_vox_neighbors(
-                coord=coord, neighborhood=neighborhood, dims="3"
+        # Number of labeled neighbors of every voxel
+        n_labeled = convolve(labeled.astype(np.uint8), kernel, mode="constant", cval=0)
+        front = np.argwhere(unlabeled & (n_labeled >= min_neighbors))
+        del n_labeled
+        if len(front) == 0:
+            break
+
+        # Labels of the neighbors of the front, read before any of them is
+        # labeled so the whole front grows at once (no scan-order bias)
+        neigh = front[:, None, :] + offsets[None, :, :]
+        inside = np.all((neigh >= 0) & (neigh < sub_shape), axis=2)
+        neigh = np.where(inside[..., None], neigh, 0)
+        neigh_lab = np.where(
+            inside, sub[neigh[..., 0], neigh[..., 1], neigh[..., 2]], 0
+        )
+        del neigh, inside
+
+        # One entry per labeled neighbor: (front voxel, label, distance)
+        rows = np.repeat(np.arange(len(front)), n_neigh)
+        labs = neigh_lab.ravel()
+        dists = np.tile(off_dist, len(front))
+        keep = labs > 0
+        rows, labs, dists = rows[keep], labs[keep], dists[keep]
+
+        # Group by (front voxel, label): count and distance of the closest
+        order = np.lexsort((dists, labs, rows))
+        rows, labs, dists = rows[order], labs[order], dists[order]
+        starts = np.flatnonzero(
+            np.r_[True, (rows[1:] != rows[:-1]) | (labs[1:] != labs[:-1])]
+        )
+        g_rows, g_labs, g_dist = rows[starts], labs[starts], dists[starts]
+        g_count = np.diff(np.r_[starts, len(rows)])
+
+        # Winner of each front voxel: most votes, then closest, then smallest
+        order = np.lexsort((g_labs, g_dist, -g_count, g_rows))
+        g_rows, g_labs = g_rows[order], g_labs[order]
+        first = np.r_[True, g_rows[1:] != g_rows[:-1]]
+        win_rows, win_labs = g_rows[first], g_labs[first]
+
+        tgt = front[win_rows]
+        sub[tgt[:, 0], tgt[:, 1], tgt[:, 2]] = win_labs
+        labeled[tgt[:, 0], tgt[:, 1], tgt[:, 2]] = True
+
+    n_left = int((sub_mask & ~labeled).sum())
+    if n_left > 0:
+        warnings.warn(
+            f"{n_left} voxels of the mask could not be labeled: they are not "
+            "connected to any labeled voxel"
+            + (
+                f" or have fewer than {min_neighbors} labeled neighbors"
+                if min_neighbors > 1
+                else ""
             )
-            # Remove from motion the coordinates out of the bounding box
-            neighbors = neighbors[
-                (neighbors[:, 0] >= 0)
-                & (neighbors[:, 0] < iparc.shape[0])
-                & (neighbors[:, 1] >= 0)
-                & (neighbors[:, 1] < iparc.shape[1])
-                & (neighbors[:, 2] >= 0)
-                & (neighbors[:, 2] < iparc.shape[2])
-            ]
-
-            # Labels of the neighbors
-            neigh_lab = iparc[neighbors[:, 0], neighbors[:, 1], neighbors[:, 2]]
-
-            # Require at least `min_neighbors` labeled neighbors to assign
-            # a label. This is the same threshold used to build `ind`
-            # above, so voxels that fail here will also be excluded from
-            # the next iteration's candidate list (their neighbor count
-            # only increases if a nearby voxel gets labeled elsewhere).
-            if len(np.argwhere(neigh_lab > 0)) >= min_neighbors:
-
-                # Remove the neighbors that are not labeled
-                neighbors = neighbors[neigh_lab > 0]
-                neigh_lab = neigh_lab[neigh_lab > 0]
-
-                unique_labels, counts = np.unique(neigh_lab, return_counts=True)
-                max_count = counts.max()
-                max_labels = unique_labels[counts == max_count]
-
-                if len(max_labels) == 1:
-                    iparc[x, y, z] = max_labels[0]
-
-                else:
-                    # In case of tie, choose the label of the closest neighbor
-                    distances = [
-                        distance.euclidean(coord, (dx, dy, dz))
-                        for (dx, dy, dz), lbl in zip(neighbors, neigh_lab, strict=False)
-                        if lbl in max_labels
-                    ]
-                    closest_label = max_labels[np.argmin(distances)]
-                    iparc[x, y, z] = closest_label
-                # most_frequent_label = np.bincount(neigh_lab[neigh_lab != 0]).argmax()
-
-        # Create a binary array where labeled voxels are marked as 1
-        binary_labels = (iparc > 0).astype(int)
-
-        # Convolve with the kernel to count labeled neighbors for each voxel
-        labeled_neighbor_count = convolve(
-            binary_labels, kernel, mode="constant", cval=0
+            + ". They are left as 0.",
+            stacklevel=2,
         )
 
-        # Mask for voxels that have at least `min_neighbors` labeled neighbors
-        mask_with_labeled_neighbors = (labeled_neighbor_count >= min_neighbors) & (
-            iparc == 0
-        )
-        ind = np.argwhere(
-            (mask_with_labeled_neighbors != 0) & (binary_labels == 0) & (mask)
-        )
-
-    # Voxels inside `mask` that never reached `min_neighbors` are left
-    # unlabeled. Made explicit here (rather than relying only on the
-    # multiplication below) so the intent is clear and safe even if
-    # `iparc` had stray nonzero values outside of proper labeling.
-    still_unlabeled = (iparc == 0) & mask.astype(bool)
-    iparc[still_unlabeled] = 0
-
-    return iparc * mask
+    out[~mask] = 0
+    return out
 
 
 #####################################################################################################

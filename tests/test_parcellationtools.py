@@ -452,6 +452,118 @@ class TestRelabeling:
         with pytest.raises(ValueError):
             named.replace_names({"": "b"})
 
+    def test_relabel_by_colortable(self, named, tmp_path):
+        n1, n2 = (named.data == 1).sum(), (named.data == 2).sum()
+        ref = {
+            "index": [0, 2, 1, 30],  # Swap of 1 and 2, and a new code for ctx-rh-a
+            "name": ["Unknown", "ctx-lh-a", "ctx-lh-b", "ctx-rh-a"],
+            "color": ["#000000", "#111111", "#222222", "#333333"],
+            "opacity": [1.0, 0.2, 0.3, 0.4],
+        }
+        named.relabel_by_colortable(ref)
+        assert named.index == [1, 2, 4, 30]
+        assert named.name == ["ctx-lh-b", "ctx-lh-a", "wm-lh-a", "ctx-rh-a"]
+        assert named.color == ["#222222", "#111111", "#ffff00", "#333333"]
+        assert named.opacity == [0.3, 0.2, 1.0, 0.4]
+        # The swap does not cascade
+        assert (named.data == 2).sum() == n1 and (named.data == 1).sum() == n2
+        assert named.data[0, 0, 0] == 2 and named.data[9, 9, 9] == 30
+
+    @pytest.mark.parametrize("fmt", ["lut", "tsv"])
+    def test_relabel_by_colortable_from_file(self, named, tmp_path, fmt):
+        loader = clabtoolkit.colorstools.ColorTableLoader
+        writer = loader.write_luttable if fmt == "lut" else loader.write_tsvtable
+        ref = {
+            "index": [2, 1],
+            "name": ["ctx-lh-a", "ctx-lh-b"],
+            "color": ["#111111", "#222222"],
+            "opacity": [1.0, 1.0],
+        }
+        out_file = tmp_path / f"ref.{fmt}"
+        writer(ref, out_file=str(out_file))
+        named.relabel_by_colortable(out_file)
+        assert named.index == [1, 2, 3, 4]
+        assert named.name[:2] == ["ctx-lh-b", "ctx-lh-a"]
+        assert named.color[:2] == ["#222222", "#111111"]
+        assert named.data[0, 0, 0] == 2
+
+    def test_relabel_by_colortable_unmatched(self, named):
+        # ctx-lh-a takes the code 4 of the unmatched wm-lh-a, which is moved
+        with pytest.warns(UserWarning, match="moved"):
+            named.relabel_by_colortable(
+                {"index": [4], "name": ["CTX-LH-A"]}, bool_case=False
+            )
+        assert named.index == [2, 3, 4, 5]
+        assert named.name == ["ctx-lh-b", "ctx-rh-a", "CTX-LH-A", "wm-lh-a"]
+        assert (named.data == 5).sum() == 2
+
+    def test_relabel_by_colortable_drop_and_errors(self, named):
+        named.relabel_by_colortable(
+            {"index": [7], "name": ["ctx-rh-a"]}, keep_unmatched=False
+        )
+        assert named.index == [7] and set(np.unique(named.data)) == {0, 7}
+        with pytest.warns(UserWarning, match="No region"):
+            named.relabel_by_colortable({"index": [1], "name": ["nothing"]})
+        with pytest.raises(ValueError, match="repeated"):
+            named.relabel_by_colortable({"index": [1, 2], "name": ["a", "a"]})
+        with pytest.raises(TypeError):
+            named.relabel_by_colortable(5)
+
+    @staticmethod
+    def _wm_parc(wm_codes, extra=None):
+        """ctx-lh-a 1, ctx-lh-b 2, ctx-rh-a 3 and their wm regions with the given codes."""
+        data = np.zeros((8, 8, 8), dtype=np.int32)
+        names = ["ctx-lh-a", "ctx-lh-b", "ctx-rh-a", "wm-lh-a", "wm-lh-b", "wm-rh-a"]
+        codes = [1, 2, 3, *wm_codes]
+        names += list(extra or {})
+        codes += list((extra or {}).values())
+        for k, code in enumerate(codes):
+            data[k, : k + 1, 0] = code  # Region k has k + 1 voxels
+        colors = [f"#0000{k:02x}" for k in range(len(codes))]
+        return Parcellation(
+            data, color_table={"index": codes, "name": names, "color": colors}
+        )
+
+    def test_correct_wm_labels(self):
+        # wm-lh-a should be 3001, which is the wrong code of wm-lh-b (chained shift)
+        parc = self._wm_parc([3001 + 14, 3001, 3003])
+        n_a, n_b = (parc.data == 3015).sum(), (parc.data == 3001).sum()
+        color_a = parc.color[parc.name.index("wm-lh-a")]
+        parc.correct_wm_labels("lh")
+        code = dict(zip(parc.name, parc.index, strict=True))
+        assert code["wm-lh-a"] == 3001 and code["wm-lh-b"] == 3002
+        assert code["wm-rh-a"] == 3003 and code["ctx-lh-a"] == 1
+        assert (parc.data == 3001).sum() == n_a and (parc.data == 3002).sum() == n_b
+        assert parc.color[parc.name.index("wm-lh-a")] == color_a
+        assert 3015 not in parc.data
+
+    def test_correct_wm_labels_hemis_and_noop(self, capsys):
+        parc = self._wm_parc([3001, 3002, 3010])
+        before = parc.data.copy()
+        parc.correct_wm_labels("lh", verbose=True)  # Already correct
+        assert (
+            np.array_equal(parc.data, before)
+            and "nothing changed" in capsys.readouterr().out
+        )
+        parc.correct_wm_labels(["lh", "rh"])
+        assert dict(zip(parc.name, parc.index, strict=True))["wm-rh-a"] == 3003
+
+    def test_correct_wm_labels_errors(self):
+        # The corrected code 3001 is taken by a region that keeps its code
+        parc = self._wm_parc([3005, 3002, 3003], extra={"other": 3001})
+        before = parc.data.copy()
+        with pytest.raises(ValueError, match="used by regions"):
+            parc.correct_wm_labels("lh")
+        assert np.array_equal(parc.data, before)
+        with pytest.raises(ValueError):
+            parc.correct_wm_labels("both")
+        # A wm region without cortex keeps its code, with a warning
+        parc = self._wm_parc([3005, 3002, 3003], extra={"wm-lh-z": 3100})
+        with pytest.warns(UserWarning, match="no cortical region"):
+            parc.correct_wm_labels("lh")
+        code = dict(zip(parc.name, parc.index, strict=True))
+        assert code["wm-lh-z"] == 3100 and code["wm-lh-a"] == 3001
+
     def test_group_by_codes(self, named):
         _, ctab = named.group_by_codes(
             {10: {"index": [1, 2], "name": "left", "color": "#123456"}},
@@ -919,3 +1031,66 @@ class TestRegionTimeSeriesFC:
     def test_get_info_of_many_unnamed_regions(self, capsys):
         RegionTimeSeries(np.random.default_rng(2).normal(size=(15, 8))).get_info()
         assert "REGION TIME SERIES" in capsys.readouterr().out
+
+
+####################################################################################################
+# Plot in the orthogonal viewer
+####################################################################################################
+class TestPlot:
+    @pytest.fixture(autouse=True)
+    def _off_screen(self):
+        pv = pytest.importorskip("pyvista")
+        previous, pv.OFF_SCREEN = pv.OFF_SCREEN, True
+        yield
+        pv.OFF_SCREEN = previous
+
+    def test_only_the_parcellation(self, named, tmp_path):
+        out = tmp_path / "figures" / "parc.png"
+        viewer = named.plot(save_path=out)
+        assert out.is_file()
+        assert viewer._img is None and viewer.parc_opacity == 1.0
+        assert viewer.plotter.shape == (2, 2)
+        assert viewer._label_names[3] == "ctx-rh-a"
+        # Colors of the color table: transparent row and the four regions
+        assert viewer._rgba_table[:, :3].tolist() == [
+            [0, 0, 0],
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+        ]
+        # The figure shows the regions, not an empty window
+        assert len(np.unique(nib.Nifti1Image(viewer._parc, np.eye(4)).get_fdata())) == 5
+
+    def test_without_the_3d_view_and_over_an_image(self, named, tmp_path):
+        image = np.random.default_rng(0).random(named.data.shape).astype(np.float32)
+        out = tmp_path / "row.png"
+        viewer = named.plot(
+            image=nib.Nifti1Image(image, named.affine),
+            view3d=False,
+            opacity=0.4,
+            radiological=True,
+            save_path=out,
+            clim=(0.0, 1.0),
+        )
+        assert out.is_file()
+        assert viewer.plotter.shape == (1, 3)
+        assert viewer._img is not None and viewer.parc_opacity == 0.4
+        assert viewer.radiological and viewer.clim == (0.0, 1.0)
+
+    def test_parcellation_without_color_table(self, sim, tmp_path):
+        viewer = sim.plot(save_path=tmp_path / "sim.png")
+        assert (tmp_path / "sim.png").is_file()
+        assert viewer._rgba_table.shape == (6, 4)
+
+    def test_the_window_is_shown(self, named, monkeypatch):
+        import clabtoolkit.visualizationtools as cltvis
+
+        shown = []
+        monkeypatch.setattr(
+            cltvis.OrthoViewer, "show", lambda self, **kw: shown.append(self) or self
+        )
+        viewer = named.plot(title="My parcellation", view3d=False)
+        assert shown == [viewer]
+        assert viewer.plotter.shape == (1, 3)
+        viewer.close()

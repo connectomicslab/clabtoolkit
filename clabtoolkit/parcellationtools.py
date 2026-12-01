@@ -36,6 +36,58 @@ from .pointstools import PointsCloud
 
 
 ####################################################################################################
+def _load_label_data_int32(img) -> np.ndarray:
+    """
+    Read a label image as an int32 array without a full-size float64 copy.
+
+    ``img.get_fdata().astype(np.int32)`` first builds a float64 copy of the whole
+    volume (8 bytes/voxel) only to throw it away. When the file carries no
+    intensity scaling the stored values are read directly instead; converting
+    integers, float32 or float64 straight to int32 gives exactly the same result
+    as going through float64 first (same truncation). Scaled images keep the
+    original float64 path so their values are unchanged.
+
+    Parameters
+    ----------
+    img : nibabel.spatialimages.SpatialImage
+        Loaded (lazy) image.
+
+    Returns
+    -------
+    np.ndarray
+        Label data as int32.
+    """
+    slope = getattr(img.dataobj, "slope", 1.0)
+    inter = getattr(img.dataobj, "inter", 0.0)
+    if slope == 1 and inter == 0:
+        return np.asanyarray(img.dataobj).astype(np.int32)
+
+    return img.get_fdata().astype(np.int32)
+
+
+####################################################################################################
+def _nonzero_labels(data: np.ndarray) -> np.ndarray:
+    """
+    Sorted unique non-zero values of a label array.
+
+    Equivalent to ``u = np.unique(data); u[u != 0]`` but sorts only the non-zero
+    voxels instead of the whole volume, which is much faster and lighter for
+    sparse parcellations on high-resolution grids.
+
+    Parameters
+    ----------
+    data : np.ndarray
+        Label array.
+
+    Returns
+    -------
+    np.ndarray
+        Sorted unique non-zero labels, with the dtype of ``data``.
+    """
+    return np.unique(data[data != 0])
+
+
+####################################################################################################
 ####################################################################################################
 ############                                                                            ############
 ############                                                                            ############
@@ -186,7 +238,7 @@ class Parcellation:
             # Load the parcellation data
             temp_iparc = nib.load(parc_file)
             self.affine = temp_iparc.affine
-            self.data = temp_iparc.get_fdata().astype(np.int32)
+            self.data = _load_label_data_int32(temp_iparc)
             self.dtype = temp_iparc.get_data_dtype()
 
             # Determine color table to load
@@ -381,8 +433,7 @@ class Parcellation:
         default opacity (1.0), and empty headerlines.
         """
         # Get unique non-zero values
-        unique_vals = np.unique(self.data)
-        unique_vals = unique_vals[unique_vals != 0]
+        unique_vals = _nonzero_labels(self.data)
 
         self.index = [int(x) for x in unique_vals]
         self.name = cltmisc.create_names_from_indices(self.index)
@@ -409,8 +460,7 @@ class Parcellation:
         """
         # Ensure index exists
         if not hasattr(self, "index") or self.index is None:
-            unique_vals = np.unique(self.data)
-            unique_vals = unique_vals[unique_vals != 0]
+            unique_vals = _nonzero_labels(self.data)
             self.index = [int(x) for x in unique_vals]
 
         # Force index to int
@@ -1613,8 +1663,7 @@ class Parcellation:
             hf.create_dataset(f"{base_cad}/header/min_label", data=self.min_label)
         else:
             # If min_label and max_label are not set, calculate them from the data
-            regions = np.unique(self.data)
-            regions = regions[regions != 0]
+            regions = _nonzero_labels(self.data)
             hf.create_dataset(f"{base_cad}/header/min_label", data=np.min(regions))
 
             # Save the maximum label
@@ -1622,8 +1671,7 @@ class Parcellation:
             hf.create_dataset(f"{base_cad}/header/max_label", data=self.max_label)
         else:
             # If min_label and max_label are not set, calculate them from the data
-            regions = np.unique(self.data)
-            regions = regions[regions != 0]
+            regions = _nonzero_labels(self.data)
             hf.create_dataset(f"{base_cad}/header/max_label", data=np.max(regions))
 
         # Save the index of the regions
@@ -1842,8 +1890,7 @@ class Parcellation:
         self.data[~mask] = 0
 
         # Get the actual codes present in the filtered data (excluding 0)
-        remaining_codes = np.unique(self.data)
-        remaining_codes = remaining_codes[remaining_codes != 0]
+        remaining_codes = _nonzero_labels(self.data)
 
         # Filter metadata arrays to match remaining codes
         if hasattr(self, "index"):
@@ -2104,8 +2151,7 @@ class Parcellation:
         self.data[np.isin(self.data, codes2remove)] = 0
 
         # Get remaining codes (excluding 0)
-        remaining_codes = np.unique(self.data)
-        remaining_codes = remaining_codes[remaining_codes != 0]
+        remaining_codes = _nonzero_labels(self.data)
 
         # Use keep_by_code to clean up metadata
         # (parc_range is called by keep_by_code, so no need to call it again)
@@ -2421,8 +2467,7 @@ class Parcellation:
 
         else:
             # Use all non-zero codes
-            codes_to_use = np.unique(self.data)
-            codes_to_use = codes_to_use[codes_to_use != 0]
+            codes_to_use = _nonzero_labels(self.data)
 
         # Create boolean mask of voxels to zero out
         if invert:
@@ -3413,8 +3458,7 @@ class Parcellation:
                 f"index, name, color and opacity must have the same length. Got {lengths}"
             )
 
-        st_codes = np.unique(self.data)
-        unique_codes = st_codes[st_codes != 0]
+        unique_codes = _nonzero_labels(self.data)
 
         index_arr = np.asarray(self.index)
         keep = np.where(np.isin(index_arr, unique_codes))[0]
@@ -3833,24 +3877,43 @@ class Parcellation:
         self.adjust_values()
 
         # Get unique structure codes in data (excluding background/0)
-        st_codes = np.unique(self.data)
-        st_codes = st_codes[st_codes != 0]
+        st_codes = _nonzero_labels(self.data)
+        st_codes_set = set(st_codes.tolist())
 
         # Leave the index if it is present in stcodes
-        new_parc = np.zeros_like(self.data)
         new_index = []
         new_name = []
         new_color = []
         new_opacity = []
+        old_codes = []
         for i, index in enumerate(self.index):
-            if index in st_codes:
+            if index in st_codes_set:
                 new_index.append(i + 1 + offset)
                 new_name.append(self.name[i])
                 new_color.append(self.color[i])
                 if hasattr(self, "opacity"):
                     new_opacity.append(self.opacity[i])
+                old_codes.append(index)
 
-                new_parc[self.data == index] = i + 1 + offset
+        # Relabel every voxel in a single pass instead of one full-volume
+        # comparison per label. Only the non-zero voxels are touched; voxels whose
+        # code is not in the index become 0, as before. old_codes is sorted
+        # (adjust_values sorts the index); with side="right" - 1 a repeated code
+        # maps to its last occurrence, matching the previous last-write-wins loop.
+        new_parc = np.zeros_like(self.data)
+        if old_codes:
+            old_codes = np.asarray(old_codes)
+            order = np.argsort(old_codes, kind="stable")
+            keys = old_codes[order]
+            new_vals = np.asarray(new_index)[order]
+
+            nz_mask = self.data != 0
+            vals = self.data[nz_mask]
+            pos = np.searchsorted(keys, vals, side="right") - 1
+            pos_ok = np.clip(pos, 0, None)
+            found = (pos >= 0) & (keys[pos_ok] == vals)
+            new_parc[nz_mask] = np.where(found, new_vals[pos_ok], 0)
+            del nz_mask, vals, pos, pos_ok, found
 
         # Update data with rearranged labels
         self.data = new_parc
@@ -3878,8 +3941,7 @@ class Parcellation:
         """
 
         # Get unique codes present in data (excluding background/0)
-        st_codes = np.unique(self.data)
-        unique_codes = st_codes[st_codes != 0]
+        unique_codes = _nonzero_labels(self.data)
 
         # Find which indices are actually present in the data
         if hasattr(self, "index"):
@@ -3964,18 +4026,22 @@ class Parcellation:
             if not isinstance(parc, Parcellation):
                 raise TypeError("All elements must be Parcellation objects")
 
-            # Deep copy and harmonize
-            tmp_parc = copy.deepcopy(parc)
+            # Shallow copy and harmonize. harmonize() only reassigns the
+            # metadata attributes, and the voxel array is only read below, so
+            # the caller's object is left untouched without deep-copying the
+            # whole volume.
+            tmp_parc = copy.copy(parc)
             tmp_parc.harmonize()
 
-            # Get non-zero indices
-            ind = np.where(tmp_parc.data != 0)
+            # Boolean mask of the non-zero voxels (1 byte/voxel, instead of the
+            # three int64 coordinate arrays np.where would return)
+            nz_mask = parc.data != 0
 
             # Adjust labels if appending
+            label_offset = self.maxlab if append else 0
             if append:
-                tmp_parc.data[ind] = tmp_parc.data[ind] + self.maxlab
                 if hasattr(tmp_parc, "index"):
-                    tmp_parc.index = [int(x + self.maxlab) for x in tmp_parc.index]
+                    tmp_parc.index = [int(x + label_offset) for x in tmp_parc.index]
 
             # Check if both parcellations have lookup tables
             has_lut = all(
@@ -4011,7 +4077,11 @@ class Parcellation:
                     self.opacity = tmp_parc.opacity
 
             # Update parcellation data
-            self.data[ind] = tmp_parc.data[ind]
+            new_vals = parc.data[nz_mask]
+            if append:
+                new_vals = new_vals + label_offset
+            self.data[nz_mask] = new_vals
+            del nz_mask, new_vals
 
         # Final harmonization
         self.harmonize()
@@ -5046,6 +5116,388 @@ class Parcellation:
         return self
 
     ######################################################################################################
+    def relabel_by_colortable(
+        self,
+        ref_colortable: "str | Path | dict | Parcellation | cltcol.ColorTableLoader",
+        bool_case: bool = True,
+        keep_unmatched: bool = True,
+        verbose: bool = False,
+    ) -> "Parcellation":
+        """
+        Relabel the regions of the parcellation with the codes of a reference color table.
+
+        The regions are matched by name: for every name of the reference color
+        table, the region of the parcellation with the same name is looked up
+        and, if its label differs from the label of the reference, its voxels
+        are relabeled with the reference label. The index, name, color and
+        opacity of every matched region are replaced by the ones of the
+        reference. All voxels are relabeled from the ORIGINAL labels, so
+        swapped labels (region A has the label of B and B the label of A) never
+        cascade.
+
+        Parameters
+        ----------
+        ref_colortable : str, Path, dict, Parcellation or ColorTableLoader
+            Reference color table. Any format read by ``ColorTableLoader``
+            (FreeSurfer LUT, TSV, or a dictionary with the keys 'index' and
+            'name', and optionally 'color' and 'opacity'), another
+            ``Parcellation`` (its color table is used) or a ``ColorTableLoader``.
+            Entries with the code 0 (background) are ignored.
+
+        bool_case : bool, optional
+            Case-sensitive name matching. Leading and trailing spaces are always
+            ignored. Default is True.
+
+        keep_unmatched : bool, optional
+            If True, the regions whose name is not in the reference keep their
+            label, name, color and opacity. If one of their labels is taken by
+            a matched region, they are moved to a new label above the largest
+            label in use, with a warning. If False, they are removed (set to 0).
+            Default is True.
+
+        verbose : bool, optional
+            Print the regions whose label changed and the unmatched regions.
+            Default is False.
+
+        Returns
+        -------
+        Parcellation
+            self, to allow method chaining.
+
+        Raises
+        ------
+        TypeError
+            If ref_colortable has an unsupported type.
+        ValueError
+            If the reference color table contains the same name twice.
+
+        Warns
+        -----
+        UserWarning
+            If no region matches the reference, if several regions are merged
+            into the same reference label, or if unmatched regions are moved to
+            a new label.
+
+        Examples
+        --------
+        >>> # Give the regions the codes and colors of the FreeSurfer LUT
+        >>> parc.relabel_by_colortable("FreeSurferColorLUT.txt")
+        >>>
+        >>> # Reference in TSV format, case-insensitive names, drop the rest
+        >>> parc.relabel_by_colortable("atlas.tsv", bool_case=False, keep_unmatched=False)
+        >>>
+        >>> # Use the color table of another parcellation
+        >>> parc.relabel_by_colortable(other_parc)
+        """
+        # ------------------------------------------------------------------
+        # Load the reference color table
+        # ------------------------------------------------------------------
+        if isinstance(ref_colortable, (Parcellation, cltcol.ColorTableLoader)):
+            ref = ref_colortable
+        elif isinstance(ref_colortable, (str, Path, dict)):
+            ref = cltcol.ColorTableLoader(ref_colortable)
+        else:
+            raise TypeError(
+                "ref_colortable must be a path, a dict, a Parcellation or a "
+                f"ColorTableLoader, got {type(ref_colortable)}"
+            )
+
+        ref_index = [int(x) for x in ref.index]
+        ref_name = list(ref.name)
+        ref_color = cltcol.harmonize_colors(list(ref.color), output_format="hex")
+        ref_opacity = [float(x) for x in ref.opacity]
+
+        def _key(name) -> str:
+            name = str(name).strip()
+            return name if bool_case else name.lower()
+
+        # Reference name -> position in the reference table
+        ref_pos: dict[str, int] = {}
+        dup_names = set()
+        for pos, (code, name) in enumerate(zip(ref_index, ref_name, strict=True)):
+            if code == 0:
+                continue
+            key = _key(name)
+            if key in ref_pos:
+                dup_names.add(str(name).strip())
+            else:
+                ref_pos[key] = pos
+        if dup_names:
+            raise ValueError(
+                "The reference color table contains repeated names, so the "
+                f"matching is ambiguous: {sorted(dup_names)}"
+            )
+
+        # ------------------------------------------------------------------
+        # Match the regions of the parcellation by name
+        # ------------------------------------------------------------------
+        self.adjust_values()  # keep only the regions present, sorted by code
+        old_index = [int(c) for c in self.index]
+        n_entries = len(old_index)
+        names = list(self.name)
+        colors = list(self.color)
+        opacities = [float(x) for x in self.opacity]
+
+        present = [int(c) for c in _nonzero_labels(self.data)]
+
+        code_map: dict[int, int] = {}  # old code -> new code
+        final: dict[int, tuple] = {}  # new code -> (name, color, opacity)
+        merged: dict[int, list[str]] = {}  # new code -> names merged into it
+        changed = []  # (name, old code, new code) for the verbose report
+        matched_pos = set()
+
+        for pos in range(n_entries):
+            rpos = ref_pos.get(_key(names[pos]))
+            if rpos is None:
+                continue
+            old, new = old_index[pos], ref_index[rpos]
+            matched_pos.add(pos)
+            code_map[old] = new
+            merged.setdefault(new, []).append(names[pos])
+            if new not in final:
+                final[new] = (ref_name[rpos], ref_color[rpos], ref_opacity[rpos])
+            if old != new:
+                changed.append((names[pos], old, new))
+
+        if not matched_pos:
+            warnings.warn(
+                "No region of the parcellation matches a name of the reference "
+                "color table; the parcellation is unchanged.",
+                stacklevel=2,
+            )
+            return self
+
+        for new, src in merged.items():
+            if len(src) > 1:
+                warnings.warn(
+                    f"Regions {src} have the same reference name and were merged "
+                    f"into the label {new}.",
+                    stacklevel=2,
+                )
+
+        # ------------------------------------------------------------------
+        # Regions without a match in the reference
+        # ------------------------------------------------------------------
+        unmatched_pos = [p for p in range(n_entries) if p not in matched_pos]
+        table_codes = set(old_index)
+        # Codes present in the volume without a color table entry are unmatched too
+        unmatched_codes = [old_index[p] for p in unmatched_pos] + [
+            c for c in present if c not in table_codes
+        ]
+        moved = []  # (name, old code, new code)
+
+        if keep_unmatched:
+            taken = set(final)
+            next_free = max(taken | set(present)) + 1
+            pos_of = {old_index[p]: p for p in unmatched_pos}
+            for c in unmatched_codes:
+                if c in taken:
+                    new = next_free
+                    next_free += 1
+                    moved.append((names[pos_of[c]] if c in pos_of else None, c, new))
+                else:
+                    new = c
+                code_map[c] = new
+                taken.add(new)
+                if c in pos_of:
+                    p = pos_of[c]
+                    final[new] = (names[p], colors[p], opacities[p])
+            if moved:
+                warnings.warn(
+                    "Unmatched regions whose label is used by the reference were "
+                    "moved to new labels: "
+                    + ", ".join(f"{n or c}: {c} -> {new}" for n, c, new in moved),
+                    stacklevel=2,
+                )
+        else:
+            for c in unmatched_codes:
+                code_map[c] = 0
+
+        # ------------------------------------------------------------------
+        # Relabel the volume in one pass from the original labels
+        # ------------------------------------------------------------------
+        keys = np.array(sorted(code_map), dtype=np.int64)
+        vals = np.array([code_map[k] for k in keys], dtype=self.data.dtype)
+        nz_mask = self.data != 0
+        new_data = np.zeros_like(self.data)
+        new_data[nz_mask] = vals[np.searchsorted(keys, self.data[nz_mask])]
+        del nz_mask
+        self.data = new_data
+
+        self.index = list(final.keys())
+        self.name = [v[0] for v in final.values()]
+        self.color = cltcol.harmonize_colors(
+            [v[1] for v in final.values()], output_format="hex"
+        )
+        self.opacity = [v[2] for v in final.values()]
+        self.adjust_values()  # sorts by code and updates the label range
+
+        if verbose:
+            print(
+                f"Matched regions: {len(matched_pos)} of {n_entries}; "
+                f"relabeled: {len(changed)}"
+            )
+            for name, old, new in changed:
+                print(f"  {name}: {old} -> {new}")
+            unmatched_names = [names[p] for p in unmatched_pos]
+            if unmatched_names:
+                action = "kept" if keep_unmatched else "removed"
+                n_show = 10
+                more = len(unmatched_names) - n_show
+                print(
+                    f"Unmatched regions ({action}): {len(unmatched_names)}: "
+                    f"{unmatched_names[:n_show]}"
+                    + (f" ... and {more} more" if more > 0 else "")
+                )
+
+        return self
+
+    ######################################################################################################
+    def correct_wm_labels(
+        self,
+        hemi: str | list[str] = "lh",
+        offset: int = 3000,
+        ctx_prefix: str = "ctx",
+        wm_prefix: str = "wm",
+        verbose: bool = False,
+    ) -> "Parcellation":
+        """
+        Give the cortical white matter regions the code of their cortical region plus an offset.
+
+        In Chimera parcellations the white matter below a cortical region has
+        the code of that region plus 3000: ``wm-lh-X`` has the code of
+        ``ctx-lh-X`` + 3000. This method restores that rule when the white
+        matter codes are wrong: for every ``<wm_prefix>-<hemi>-X`` region whose
+        ``<ctx_prefix>-<hemi>-X`` region exists, the voxels are relabeled with
+        the code of the cortical region plus ``offset``. Names, colors and
+        opacities are kept, and the regions already following the rule are not
+        changed. All voxels are relabeled in one pass from the original codes,
+        so codes that are shifted onto each other do not cascade.
+
+        Parameters
+        ----------
+        hemi : str or list of str, optional
+            Hemisphere(s) to correct: "lh", "rh", or a list such as
+            ["lh", "rh"]. Default is "lh".
+
+        offset : int, optional
+            Difference between the code of a white matter region and the code
+            of its cortical region. Default is 3000.
+
+        ctx_prefix : str, optional
+            Prefix of the cortical region names. Default is "ctx".
+
+        wm_prefix : str, optional
+            Prefix of the white matter region names. Default is "wm".
+
+        verbose : bool, optional
+            Print the regions whose code changed. Default is False.
+
+        Returns
+        -------
+        Parcellation
+            self, to allow method chaining.
+
+        Raises
+        ------
+        ValueError
+            If hemi is not "lh" or "rh", a white matter or cortical name is
+            repeated, or a corrected code is already used by a region that
+            keeps its code. Nothing is changed in that case.
+
+        Warns
+        -----
+        UserWarning
+            If white matter regions have no cortical region with the same name;
+            they keep their code.
+
+        Examples
+        --------
+        >>> # Correct the left hemisphere (wm-lh-X = ctx-lh-X + 3000)
+        >>> parc.correct_wm_labels("lh")
+        >>>
+        >>> # Both hemispheres, printing the changes
+        >>> parc.correct_wm_labels(["lh", "rh"], verbose=True)
+        """
+        from collections import Counter
+
+        hemis = [hemi] if isinstance(hemi, str) else list(hemi)
+        if not hemis or any(h not in ("lh", "rh") for h in hemis):
+            raise ValueError(f"hemi must be 'lh', 'rh' or a list of them, got {hemi!r}")
+
+        self.adjust_values()
+        names = list(self.name)
+        codes = [int(c) for c in self.index]
+        code_of = dict(zip(names, codes, strict=True))
+
+        ref = {"index": [], "name": [], "color": [], "opacity": []}
+        changes = []  # (name, old code, new code)
+        no_ctx = []
+
+        for h in dict.fromkeys(hemis):
+            wm_tag, ctx_tag = f"{wm_prefix}-{h}-", f"{ctx_prefix}-{h}-"
+            repeated = sorted(
+                n
+                for n, k in Counter(names).items()
+                if k > 1 and n.startswith((wm_tag, ctx_tag))
+            )
+            if repeated:
+                raise ValueError(
+                    f"Repeated region names, the matching is ambiguous: {repeated[:10]}"
+                )
+
+            for pos, name in enumerate(names):
+                if not name.startswith(wm_tag):
+                    continue
+                ctx_name = ctx_tag + name[len(wm_tag) :]
+                if ctx_name not in code_of:
+                    no_ctx.append(name)
+                    continue
+                new = code_of[ctx_name] + offset
+                if codes[pos] != new:
+                    changes.append((name, codes[pos], new))
+                    ref["index"].append(new)
+                    ref["name"].append(name)
+                    ref["color"].append(self.color[pos])
+                    ref["opacity"].append(self.opacity[pos])
+
+        if no_ctx:
+            warnings.warn(
+                f"{len(no_ctx)} white matter region(s) have no cortical region with "
+                f"the same name and keep their code: {no_ctx[:10]}",
+                stacklevel=2,
+            )
+
+        if not changes:
+            if verbose:
+                print(
+                    "The white matter codes already follow the rule; nothing changed."
+                )
+            return self
+
+        # A corrected code must not be taken by a region that keeps its code
+        moved = {old for _, old, _ in changes}
+        kept = {c for c in codes if c not in moved}
+        clash = sorted({new for _, _, new in changes} & kept)
+        if clash:
+            owners = [names[codes.index(c)] for c in clash[:10]]
+            raise ValueError(
+                f"The corrected codes {clash[:10]} are used by regions that keep "
+                f"their code ({owners}); nothing was changed."
+            )
+
+        # The regions are matched by name, so relabel_by_colortable does the
+        # relabeling in one pass and keeps the names, colors and opacities.
+        self.relabel_by_colortable(ref, bool_case=True, keep_unmatched=True)
+
+        if verbose:
+            print(f"Corrected white matter regions: {len(changes)}")
+            for name, old, new in changes:
+                print(f"  {name}: {old} -> {new}")
+
+        return self
+
+    ######################################################################################################
     def parc_range(self) -> None:
         """
         Update minimum and maximum label values in parcellation.
@@ -5068,8 +5520,7 @@ class Parcellation:
         """
 
         # Get unique non-zero elements
-        unique_codes = np.unique(self.data)
-        nonzero_codes = unique_codes[unique_codes != 0]
+        nonzero_codes = _nonzero_labels(self.data)
 
         if nonzero_codes.size > 0:
             self.minlab = np.min(nonzero_codes)
@@ -5197,7 +5648,7 @@ class Parcellation:
 
         # Read the config file in order to get default settings and units
         config = cltmisc.load_json(def_config_file)
-        vol_units = config["metrics_units"]["volume"]
+        vol_units = config["metric"]["volume"]["units"]
 
         # ------------------------------------------------------------------
         # Validate the output path first, so a bad path fails before computing
@@ -5460,6 +5911,122 @@ class Parcellation:
         )
 
         return volume_table
+
+    ######################################################################################################
+    def plot(
+        self,
+        image: str | Path | nib.spatialimages.SpatialImage | np.ndarray = None,
+        view3d: bool = True,
+        opacity: float = None,
+        radiological: bool = False,
+        show_crosshair: bool = True,
+        notebook: bool = False,
+        window_size: tuple = None,
+        title: str = None,
+        save_path: str | Path = None,
+        **kwargs,
+    ):
+        """
+        Plot the parcellation in an orthogonal viewer (axial, coronal and sagittal views).
+
+        The regions are drawn with the colors of the parcellation. The viewer is the
+        ``OrthoViewer`` of the ``visualizationtools`` module: a click or a drag in a
+        view moves the cursor, the mouse wheel changes the slice, and the name of the
+        region under the cursor is shown. The parcellation can be plotted alone or
+        over an image.
+
+        Parameters
+        ----------
+        image : str, Path, nibabel image or np.ndarray, optional
+            Image to show under the parcellation (for example the T1w image). The
+            parcellation is resampled onto its grid if they differ. If None, only
+            the parcellation is plotted. Default is None.
+
+        view3d : bool, optional
+            If True, the window has a 2x2 layout with the three views and a 3D view
+            of the three planes. If False, only the three views, in a row (1x3).
+            Default is True.
+
+        opacity : float, optional
+            Opacity of the parcellation, between 0 and 1. If None, 1 when the
+            parcellation is plotted alone and 0.6 over an image. Default is None.
+
+        radiological : bool, optional
+            Radiological convention (patient's right on the left of the screen).
+            Default is False.
+
+        show_crosshair : bool, optional
+            Whether the crosshair is drawn. Default is True.
+
+        notebook : bool, optional
+            If False, the viewer opens in a separate window, where the mouse can be
+            used. If True, it is embedded in the Jupyter notebook. Default is False.
+
+        window_size : tuple, optional
+            Size of the window in pixels. If None, (1200, 900) with the 3D view and
+            (1500, 520) without it. Default is None.
+
+        title : str, optional
+            Title of the window. If None, the name of the parcellation file.
+            Default is None.
+
+        save_path : str or Path, optional
+            If given, no window is opened: the figure is rendered off-screen and
+            saved to this image file. Default is None.
+
+        **kwargs
+            Other options of ``OrthoViewer``, such as ``cmap`` and ``clim`` for the
+            image or ``background_label``.
+
+        Returns
+        -------
+        OrthoViewer
+            The viewer. Its ``cursor`` attribute is the last position of the cursor
+            in world coordinates (mm).
+
+        Examples
+        --------
+        >>> parc = Parcellation("aparc+aseg.nii.gz")
+        >>> parc.plot()  # only the parcellation
+        >>> parc.plot(view3d=False)  # three views in a row, without the 3D view
+        >>> parc.plot(image="T1w.nii.gz", opacity=0.5)  # over an image
+        >>> parc.plot(save_path="parcellation.png")  # save it without a window
+        """
+
+        # Imported here because visualizationtools imports this module
+        from . import visualizationtools as cltvis
+
+        if title is None:
+            parc_file = getattr(self, "parc_file", None)
+            if isinstance(parc_file, (str, Path)) and os.path.isfile(parc_file):
+                title = os.path.basename(parc_file)
+            else:
+                title = "Parcellation"
+
+        save = save_path is not None
+        viewer = cltvis.OrthoViewer(
+            image=image,
+            parcellation=self,
+            view3d=view3d,
+            parc_opacity=opacity,
+            radiological=radiological,
+            show_crosshair=show_crosshair,
+            notebook=False if save else notebook,
+            window_size=window_size,
+            title=title,
+            off_screen=save,
+            **kwargs,
+        )
+
+        if save:
+            save_path = Path(save_path)
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            viewer.screenshot(save_path)
+            viewer.close()
+        else:
+            viewer.show()
+
+        return viewer
 
     ######################################################################################################
     def print_properties(self):

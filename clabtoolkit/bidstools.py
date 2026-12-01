@@ -2,12 +2,13 @@
 datasets.
 
 It lets you work with BIDS naming conventions, edit entities in single filenames or
-across a whole dataset, copy and inspect datasets, and generate database tables from
-BIDS structures.
+across a whole dataset, copy and inspect datasets, remove subjects, sessions or
+acquisitions from them, and generate database tables from BIDS structures.
 """
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -1197,8 +1198,8 @@ def copy_bids_folder(
 
     """
 
-    bids_dir = cltmisc.remove_trailing_separators(bids_dir)
-    out_dir = cltmisc.remove_trailing_separators(out_dir)
+    bids_dir = os.path.abspath(cltmisc.remove_trailing_separators(bids_dir))
+    out_dir = os.path.abspath(cltmisc.remove_trailing_separators(out_dir))
 
     if not os.path.isdir(bids_dir):
         raise FileNotFoundError(f"The BIDs directory {bids_dir} does not exist.")
@@ -1207,7 +1208,7 @@ def copy_bids_folder(
         raise FileNotFoundError(f"The output directory {out_dir} does not exist.")
 
     if deriv_dir is not None:
-        deriv_dir = cltmisc.remove_trailing_separators(deriv_dir)
+        deriv_dir = os.path.abspath(cltmisc.remove_trailing_separators(deriv_dir))
         if not os.path.isdir(deriv_dir):
             raise FileNotFoundError(
                 f"The derivatives directory {deriv_dir} does not exist."
@@ -1220,7 +1221,7 @@ def copy_bids_folder(
     if subjects_to_copy is None:
         subjects_to_copy = get_subjects(bids_dir)
     else:
-        # Check if the cad "sub-" is in the subjects_to_copy of not add it
+        # Add the "sub-" prefix to the IDs that do not have it
         subjects_to_copy = [
             sub if sub.startswith("sub-") else f"sub-{sub}" for sub in subjects_to_copy
         ]
@@ -1235,52 +1236,91 @@ def copy_bids_folder(
     # Number of subjects to copy
     n_subj = len(subjects_to_copy)
 
-    # Selecting the derivatives folder
+    # Selecting the derivatives folders
+    copy_derivatives = False
+    der_pipe_folders = []
     if include_derivatives is not None:
-        copy_derivatives = True
+        if isinstance(include_derivatives, str):
+            include_derivatives = [include_derivatives]
 
         if deriv_dir is None:
             deriv_dir = os.path.join(bids_dir, "derivatives")
 
         if not os.path.isdir(deriv_dir):
-            # Lunch a warning message if the derivatives folder does not exist
-            print("WARNING: The derivatives folder does not exist.")
-            print("WARNING: The derivatives folder will not be copied.")
-            copy_derivatives = False
-        else:
-            # Check if the derivatives folder is empty
-            if len(os.listdir(deriv_dir)) == 0:
-                print("WARNING: The derivatives folder is empty.")
-                print("WARNING: The derivatives folder will not be copied.")
-                copy_derivatives = False
-
-        # Selecting all the derivatives folders
-        directories = os.listdir(deriv_dir)
-        der_pipe_folders = []
-        for directory in directories:
-            pipe_dir = os.path.join(deriv_dir, directory)
-            if not directory.startswith(".") and os.path.isdir(pipe_dir):
-                der_pipe_folders.append(pipe_dir)
-
-        if isinstance(include_derivatives, str):
-            include_derivatives = [include_derivatives]
-
-        if "all" not in include_derivatives:
-            include_derivatives = [
-                os.path.join(deriv_dir, i) for i in include_derivatives
-            ]
-            der_pipe_folders = cltmisc.list_intercept(
-                der_pipe_folders, include_derivatives
-            )
-
-        if len(der_pipe_folders) == 0:
             print(
-                "WARNING: No derivatives folders were found with the specified names."
+                f"WARNING: The derivatives folder {deriv_dir} does not exist. "
+                "No derivatives will be copied."
             )
-            copy_derivatives = False
-    else:
-        copy_derivatives = False
-        der_pipe_folders = []
+        else:
+            der_pipe_folders = sorted(
+                os.path.join(deriv_dir, d)
+                for d in os.listdir(deriv_dir)
+                if not d.startswith(".") and os.path.isdir(os.path.join(deriv_dir, d))
+            )
+
+            if len(der_pipe_folders) == 0:
+                print(
+                    f"WARNING: The derivatives folder {deriv_dir} is empty. "
+                    "No derivatives will be copied."
+                )
+            elif "all" not in include_derivatives:
+                requested = [str(d).rstrip(os.sep) for d in include_derivatives]
+                available = [os.path.basename(p) for p in der_pipe_folders]
+                missing = [d for d in requested if d not in available]
+                if missing:
+                    print(
+                        "WARNING: No derivatives folders were found with the "
+                        f"names: {', '.join(missing)}"
+                    )
+                der_pipe_folders = [
+                    p for p in der_pipe_folders if os.path.basename(p) in requested
+                ]
+
+            copy_derivatives = len(der_pipe_folders) > 0
+
+    # Session label carried by a folder or file name (e.g. "ses-01" or "sub-01_ses-01")
+    ses_regex = re.compile(r"(?:^|_)ses-([A-Za-z0-9]+)")
+
+    def _copy_file(src: str, dst: str) -> None:
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+        except Exception as e:
+            print(f"WARNING: The file {src} could not be copied: {e}")
+
+    def _get_session(names: list) -> str | None:
+        for name in names:
+            match = ses_regex.search(name)
+            if match:
+                return match.group(1)
+        return None
+
+    def _keep_file(
+        folders: list,
+        fname: str,
+        at_subject_root: bool,
+        ses_id: str | None,
+        entity_patterns: list,
+        suffix: str | None,
+    ) -> bool:
+        """Decide if a file matches the session, entities and suffix requested."""
+        if ses_id is not None:
+            file_ses = _get_session(folders + [fname])
+            if file_ses is None:
+                # Files without session are only kept at the subject level
+                # (e.g. sub-01_sessions.tsv)
+                if not at_subject_root:
+                    return False
+            elif file_ses != ses_id:
+                return False
+
+        if any(not pattern.search(fname) for pattern in entity_patterns):
+            return False
+
+        if suffix is not None and not fname.split(".", 1)[0].endswith(f"_{suffix}"):
+            return False
+
+        return True
 
     progress = Progress(
         TextColumn("[bold blue]{task.description}", justify="right"),
@@ -1291,177 +1331,496 @@ def copy_bids_folder(
     )
     with progress:
         task = progress.add_task(
-            "[cyan]Copying BIDs folder and derivatives...", total=None
+            "[cyan]Copying BIDs folder and derivatives...", total=n_subj
         )
-        progress.update(task, total=n_subj)
-        progress.start_task(task)
-        progress.update(task, completed=0)
 
         # Loop around all the subjects
         for i, full_id in enumerate(subjects_to_copy):  # Loop along the IDs
+            progress.update(task, description=f"[red]Copying subject: {full_id}")
 
-            # Extract the subject id
+            # Extract the entities from the subject id
             subj_entity = str2entity(full_id)
+            subj_entity.pop("extension", None)
+            suffix = subj_entity.pop("suffix", None)
+            subj_id = subj_entity.pop("sub", None)
+            ses_id = subj_entity.pop("ses", None)
 
-            # Remove the extension from the subj_entity
-            if "extension" in subj_entity.keys():
-                del subj_entity["extension"]
-
-            if "suffix" in subj_entity.keys():
-                suffix = subj_entity["suffix"]
-                del subj_entity["suffix"]
-
-            else:
-                suffix = None
-
-            # Generate a list with the format [key_value]
-            file_filter = [f"{k}-{v}" for k, v in subj_entity.items()]
-            fold_filter = [f"{k}-{v}" for k, v in subj_entity.items()]
-
-            if suffix is not None:
-                file_filter.append(f"_{suffix}")
-
-            if subj_entity is None:
+            if not subj_id:
                 print(f"WARNING: The subject ID {full_id} is not valid.")
+                progress.update(task, completed=i + 1)
                 continue
 
-            subj_id = subj_entity["sub"]
-
-            subj_dir = os.path.join(bids_dir, f"sub-{subj_id}")
-            all_subj_subfold = cltmisc.get_leaf_directories(subj_dir)
-
-            # Upgrade the progress bar and include the subject id on the text
-            progress.update(
-                task, description=f"[red]Copying subject: {full_id}", completed=i + 1
-            )
-
-            # Detect the session id if it exists
-            ses_id = None
-            if "ses" in subj_entity.keys():
-                ses_id = subj_entity["ses"]
-                full_ses_id = f"ses-{ses_id}"
-
-                all_subj_subfold = cltmisc.filter_by_substring(
-                    input_list=all_subj_subfold, or_filter=full_ses_id
-                )
+            # The remaining entities (e.g. run-01) must be present in the filenames
+            entity_patterns = [
+                re.compile(rf"(?:^|_){re.escape(k)}-{re.escape(v)}(?![A-Za-z0-9])")
+                for k, v in subj_entity.items()
+            ]
 
             #######  Copying the BIDs folder
-            if "all" not in folders_to_copy:
-                tmp_list = [os.path.basename(i) for i in all_subj_subfold]
-                indexes = cltmisc.get_indexes_by_substring(tmp_list, folders_to_copy)
-                all_subj_subfold = [all_subj_subfold[i] for i in indexes]
+            subj_dir = os.path.join(bids_dir, f"sub-{subj_id}")
+            if not os.path.isdir(subj_dir):
+                print(
+                    f"WARNING: The subject sub-{subj_id} does not exist in {bids_dir}."
+                )
+            else:
+                for root, _, files in os.walk(subj_dir):
+                    rel_dir = os.path.relpath(root, subj_dir)
+                    folders = [] if rel_dir == "." else rel_dir.split(os.sep)
 
-            raw_files_to_copy = []
-            # Loop along all the folders to copy
-            for fc in all_subj_subfold:
-                all_subj_raw_files = cltmisc.get_all_files(fc)
-
-                raw_files_to_copy = raw_files_to_copy + all_subj_raw_files
-
-            # Filtering the files to copy according to the full
-            raw_files_to_copy = cltmisc.filter_by_substring(
-                input_list=raw_files_to_copy,
-                or_filter=f"sub-{subj_id}",
-                and_filter=file_filter,
-            )
-
-            for file in raw_files_to_copy:
-                if os.path.isfile(file):
-                    # Copying the file
-                    try:
-                        dest_dir = file.replace(bids_dir, out_dir)
-                        os.makedirs(os.path.dirname(dest_dir), exist_ok=True)
-                        shutil.copy2(file, dest_dir)
-                    except Exception:
-                        print(f"WARNING: The file {file} could not be copied.")
+                    if "all" not in folders_to_copy and not any(
+                        f in folders_to_copy for f in folders
+                    ):
                         continue
 
-            # Copying the Derivatives folder
+                    for fname in files:
+                        if _keep_file(
+                            folders,
+                            fname,
+                            len(folders) == 0,
+                            ses_id,
+                            entity_patterns,
+                            suffix,
+                        ):
+                            src = os.path.join(root, fname)
+                            _copy_file(
+                                src,
+                                os.path.join(out_dir, os.path.relpath(src, bids_dir)),
+                            )
+
+            ####### Copying the Derivatives folder
             if copy_derivatives:
-                # Loop along all the derivatives folders
+                # Matches sub-01, sub-01_ses-01 or sub-01.html but not sub-010
+                subj_regex = re.compile(rf"^sub-{re.escape(subj_id)}(?![A-Za-z0-9])")
+
                 for pipe_dir in der_pipe_folders:
-                    # Check if the derivatives folder exists
-                    if os.path.isdir(pipe_dir):
-                        # Copying the derivatives folder
-                        subj_deriv = glob(os.path.join(pipe_dir, f"sub-{subj_id}*"))
+                    pipe_out_dir = os.path.join(
+                        out_dir, "derivatives", os.path.basename(pipe_dir)
+                    )
 
-                        if len(subj_deriv) > 0:
+                    for entry in sorted(os.listdir(pipe_dir)):
+                        if not subj_regex.match(entry):
+                            continue
 
-                            # Detecting the files and folders to copy.
-                            # We are doing this separation because there are derivatives that contain
-                            # only the folders with the name of the subject and not the files (i.e. freesurfer)
+                        src = os.path.join(pipe_dir, entry)
 
-                            # Loop along all the folders to copy
-                            deriv_files_to_copy = []
-                            deriv_folds_to_copy = []
-                            for deriv in subj_deriv:
+                        # Files stored at the pipeline level (e.g. sub-01.html)
+                        if not os.path.isdir(src):
+                            if _keep_file(
+                                [], entry, True, ses_id, entity_patterns, None
+                            ):
+                                _copy_file(src, os.path.join(pipe_out_dir, entry))
+                            continue
 
-                                # Detect the files and folders to copy
-                                tmp_fold_to_copy = cltmisc.filter_by_substring(
-                                    input_list=deriv,
-                                    or_filter=f"sub-{subj_id}",
-                                    and_filter=fold_filter,
-                                )
+                        # Only the files are copied, so the empty folders are
+                        # never created in the output directory
+                        for root, _, files in os.walk(src, followlinks=True):
+                            rel_dir = os.path.relpath(root, src)
+                            folders = [] if rel_dir == "." else rel_dir.split(os.sep)
 
-                                if len(tmp_fold_to_copy) > 0:
-                                    # Detect the files and folders to copy
-                                    for tmp in tmp_fold_to_copy:
-                                        if os.path.isdir(tmp):
-                                            deriv_folds_to_copy.append(tmp)
-                                        else:
-                                            deriv_files_to_copy.append(tmp)
-                                else:
-                                    all_subj_deriv_files = cltmisc.get_all_files(deriv)
-
-                                    # Filtering the files to copy according to the full
-                                    all_subj_deriv_files = cltmisc.filter_by_substring(
-                                        input_list=all_subj_deriv_files,
-                                        or_filter=f"sub-{subj_id}",
-                                        and_filter=fold_filter,
+                            for fname in files:
+                                if _keep_file(
+                                    [entry] + folders,
+                                    fname,
+                                    len(folders) == 0,
+                                    ses_id,
+                                    entity_patterns,
+                                    None,
+                                ):
+                                    file_src = os.path.join(root, fname)
+                                    _copy_file(
+                                        file_src,
+                                        os.path.join(
+                                            pipe_out_dir,
+                                            os.path.relpath(file_src, pipe_dir),
+                                        ),
                                     )
 
-                                    deriv_files_to_copy = (
-                                        deriv_files_to_copy + all_subj_deriv_files
-                                    )
+            progress.update(task, completed=i + 1)
 
-                            # Copying the folders
-                            if len(deriv_folds_to_copy) > 0:
-                                for fold in deriv_folds_to_copy:
-                                    try:
-                                        dest_dir = fold.replace(
-                                            deriv_dir,
-                                            os.path.join(out_dir, "derivatives"),
-                                        )
-                                        os.makedirs(dest_dir, exist_ok=True)
-                                        shutil.copytree(
-                                            fold, dest_dir, dirs_exist_ok=True
-                                        )
-                                    except Exception:
-                                        print(
-                                            f"WARNING: The folder or file {fold} could not be copied."
-                                        )
-                                        continue
 
-                            # Copying the files
-                            if len(deriv_files_to_copy) > 0:
-                                for file in deriv_files_to_copy:
-                                    try:
-                                        dest_dir = file.replace(
-                                            deriv_dir,
-                                            os.path.join(out_dir, "derivatives"),
-                                        )
-                                        os.makedirs(
-                                            os.path.dirname(dest_dir), exist_ok=True
-                                        )
-                                        shutil.copy2(file, dest_dir)
-                                    except Exception:
-                                        print(
-                                            f"WARNING: The file {file} could not be copied."
-                                        )
-                                        continue
+def _name_entities(name: str) -> dict:
+    """Entities (key-value pairs) of the name of a file or folder, as a dictionary."""
 
-        # Update the progress bar to 100%
-        progress.update(task, completed=n_subj)
+    parts = name.split("_")
+    # The extension follows the last part: "sub-01.html" is of the subject 01
+    parts[-1] = parts[-1].split(".", 1)[0]
+
+    entities = {}
+    for part in parts:
+        if "-" in part:
+            key, value = part.split("-", 1)
+            entities[key] = value
+    return entities
+
+
+def _is_empty_tree(folder: str) -> bool:
+    """Whether a folder has no files at all, only (maybe) empty folders."""
+
+    for path, dirs, files in os.walk(folder):
+        if files or any(os.path.islink(os.path.join(path, d)) for d in dirs):
+            return False
+    return True
+
+
+def _find_bids_matches(
+    root_dir: str, target: dict, top_names: list[str] = None
+) -> list[str]:
+    """
+    Find the files and folders of a BIDs tree that belong to an identifier.
+
+    Parameters
+    ----------
+    root_dir : str
+        BIDs directory or folder of a derivatives pipeline. Only its entries starting
+        with ``sub-`` are searched.
+
+    target : dict
+        Entities of the identifier, such as ``{"sub": "01", "ses": "02"}``.
+
+    top_names : list of str, optional
+        Names of the entries of ``root_dir``, to list the folder only once when
+        several identifiers are searched. If None, the folder is listed.
+        Default is None.
+
+    Returns
+    -------
+    list of str
+        Paths that have all the entities of the identifier, taking them from their
+        own name and from the ``sub-*`` and ``ses-*`` folders that contain them. A
+        folder that matches is listed alone, without its contents. Folders of other
+        subjects or sessions and symbolic links to folders are not entered. The
+        folders without files found on the way (such as the ``anat`` folder that a
+        pipeline created and left empty) are listed too.
+    """
+
+    matches = []
+
+    def visit(name, path, is_dir, context):
+        entities = {**context, **_name_entities(name)}
+        if all(entities.get(key) == value for key, value in target.items()):
+            matches.append(path)
+            return
+        if not is_dir():
+            return
+        # Folder of another subject, session, acquisition...
+        if any(key in target and target[key] != v for key, v in entities.items()):
+            return
+        # Folder without files of the subject or session: nothing to keep
+        if _is_empty_tree(path):
+            matches.append(path)
+            return
+        # Only the subject and session folders give their entities to their files
+        is_level = name.startswith(("sub-", "ses-"))
+        search(path, entities if is_level else context)
+
+    def search(folder, context):
+        try:
+            entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError:
+            return
+        for entry in entries:
+            is_dir = functools.partial(entry.is_dir, follow_symlinks=False)
+            visit(entry.name, entry.path, is_dir, context)
+
+    def is_real_dir(path):
+        return os.path.isdir(path) and not os.path.islink(path)
+
+    if top_names is None:
+        try:
+            top_names = sorted(os.listdir(root_dir))
+        except OSError:
+            top_names = []
+
+    for name in top_names:
+        # The entries of other subjects are skipped without looking at them
+        if not name.startswith("sub-"):
+            continue
+        if _name_entities(name).get("sub") != target.get("sub"):
+            continue
+        path = os.path.join(root_dir, name)
+        visit(name, path, functools.partial(is_real_dir, path), {})
+
+    return matches
+
+
+def remove_bids_folder(
+    bids_dir: str | Path,
+    full_ids: list | str | Path,
+    deriv_dir: str | Path = None,
+    deriv_folders: str | list = None,
+    only_derivatives: bool = True,
+    simulate: bool = False,
+    n_jobs: int = 1,
+) -> list[str]:
+    """
+    Remove subjects, sessions or acquisitions from a BIDs dataset and its derivatives.
+
+    The data of an identifier are the files and folders that have all its entities,
+    in their own name or in the ``sub-*`` and ``ses-*`` folders that contain them:
+
+    - ``sub-01`` removes the whole subject.
+    - ``sub-01_ses-02`` removes that session, and the files of the subject folder
+      named with it (such as ``sub-01_ses-02_scans.tsv``).
+    - ``sub-01_ses-02_acq-3T_run-01`` removes only the files and folders with those
+      entities (``sub-01_ses-02_acq-3T_run-01_T1w.nii.gz`` or
+      ``sub-01_ses-02_acq-3T_desc-brain_run-01_mask.nii.gz``, but not ``run-02``).
+
+    In the derivatives both layouts are handled: ``<pipeline>/sub-01/ses-02/...`` and
+    the folders named with the identifier directly inside the pipeline, as FreeSurfer
+    does (``freesurfer/sub-01_ses-02_acq-3T_run-01``). The folders left empty are
+    removed too, as well as the folders of the subject or session that were already
+    empty (such as an ``anat`` folder that a pipeline created without writing its
+    results). **The deletion cannot be undone**: run it first with
+    ``simulate=True`` to see what would be removed.
+
+    Parameters
+    ----------
+    bids_dir : str or Path
+        Path to the BIDs directory.
+
+    full_ids : list, str or Path
+        Identifiers to remove (e.g., "sub-01", "sub-01_ses-01" or
+        "sub-01_ses-01_acq-3T_run-01"): one identifier, a list, or a text file with
+        one identifier per line (empty lines and lines starting with ``#`` are
+        ignored). Identifiers without the ``sub`` entity, or with something that is
+        not a key-value pair (such as ``sub-01_T1w``), are reported and skipped.
+
+    deriv_dir : str or Path, optional
+        Path to the derivatives directory. Required if ``only_derivatives`` is True.
+        Default is None.
+
+    deriv_folders : str or list, optional
+        Derivatives folders (pipelines) to remove the data from. If "all", all the
+        folders of ``deriv_dir``. Required when ``deriv_dir`` is given.
+        Default is None.
+
+    only_derivatives : bool, optional
+        If True, only the derivatives are removed and the raw BIDs data are kept.
+        If False, the raw data are removed too. Default is True.
+
+    simulate : bool, optional
+        If True, nothing is removed: the function only returns what would be removed.
+        Default is False.
+
+    n_jobs : int, optional
+        Number of identifiers searched, and of files and folders removed, at the
+        same time (in threads). It helps when the dataset is on slow or networked
+        storage. Default is 1.
+
+    Returns
+    -------
+    list of str
+        Paths of the files and folders that were removed (or that would be removed
+        with ``simulate=True``). Folders are listed alone, without their contents.
+
+    Raises
+    ------
+    FileNotFoundError
+        If the BIDs directory or the derivatives directory (when specified) does not
+        exist.
+
+    ValueError
+        If ``only_derivatives`` is True but ``deriv_dir`` is not specified, or if
+        ``deriv_dir`` is specified without ``deriv_folders``.
+
+    Examples
+    --------
+    >>> # See what would be removed from the FreeSurfer derivatives
+    >>> paths = remove_bids_folder(
+    ...     "/data/bids",
+    ...     ["sub-01_ses-01_acq-3T_run-01"],
+    ...     deriv_dir="/data/bids/derivatives",
+    ...     deriv_folders="freesurfer",
+    ...     simulate=True,
+    ... )
+    >>>
+    >>> # Remove the subjects of a text file from the raw data and all the derivatives
+    >>> remove_bids_folder(
+    ...     "/data/bids",
+    ...     "/data/ids_to_remove.txt",
+    ...     deriv_dir="/data/bids/derivatives",
+    ...     deriv_folders="all",
+    ...     only_derivatives=False,
+    ... )
+    """
+
+    console = Console()
+
+    bids_dir = cltmisc.remove_trailing_separators(str(bids_dir))
+    if not os.path.isdir(bids_dir):
+        raise FileNotFoundError(f"The BIDs directory {bids_dir} does not exist.")
+
+    if deriv_dir is not None:
+        deriv_dir = cltmisc.remove_trailing_separators(str(deriv_dir))
+        if not os.path.isdir(deriv_dir):
+            raise FileNotFoundError(
+                f"The derivatives directory {deriv_dir} does not exist."
+            )
+        if deriv_folders is None:
+            raise ValueError(
+                "deriv_folders must be specified with deriv_dir: 'all' or the names "
+                "of the derivatives folders."
+            )
+
+    # If only_derivatives is True, we will not delete the raw BIDs data
+    if only_derivatives and deriv_dir is None:
+        raise ValueError("If only_derivatives is True, deriv_dir must be specified.")
+
+    if full_ids is None:
+        console.print("[yellow]No IDs specified. Nothing to remove.")
+        return []
+    # Imported here to avoid a circular import (pipelinetools imports bidstools)
+    from .pipelinetools import get_fullids2process
+
+    full_ids = get_fullids2process(full_ids)
+
+    # Folders to search: the pipelines of the derivatives and the raw data
+    roots = []
+    if deriv_dir is not None:
+        if isinstance(deriv_folders, str) and deriv_folders.lower() == "all":
+            deriv_folders = sorted(
+                name
+                for name in os.listdir(deriv_dir)
+                if not name.startswith(".")
+                and os.path.isdir(os.path.join(deriv_dir, name))
+            )
+        elif isinstance(deriv_folders, str):
+            deriv_folders = [deriv_folders]
+
+        for deriv_folder in deriv_folders:
+            pipe_dir = os.path.join(deriv_dir, deriv_folder)
+            if os.path.isdir(pipe_dir):
+                roots.append(pipe_dir)
+            else:
+                console.print(f"[yellow]Derivatives folder not found: {pipe_dir}")
+    if not only_derivatives:
+        roots.append(bids_dir)
+
+    # Valid identifiers
+    targets = []  # (identifier, entities)
+    for full_id in full_ids:
+        try:
+            parsed = str2entity(full_id)
+        except ValueError:
+            parsed = {}
+        if "sub" not in parsed or "suffix" in parsed or "extension" in parsed:
+            console.print(f"[yellow]Not a valid ID, skipped: {full_id}")
+            continue
+        targets.append((full_id, parsed))
+
+    # The folders are listed once, not for every identifier
+    top_names = {}
+    for root in roots:
+        try:
+            names = sorted(n for n in os.listdir(root) if n.startswith("sub-"))
+        except OSError:
+            names = []
+        top_names[root] = names
+
+    progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=None),
+        "[progress.percentage]{task.percentage:>3.1f}%",
+        "•",
+        MofNCompleteColumn(),
+        "•",
+        TimeRemainingColumn(),
+        console=console,
+    )
+
+    def run(function, items, description):
+        """Apply the function to the items, in threads if asked, in their order."""
+        results = [None] * len(items)
+        task_id = progress.add_task(description=description, total=len(items))
+        if n_jobs and n_jobs > 1 and len(items) > 1:
+            with ThreadPoolExecutor(max_workers=n_jobs) as executor:
+                futures = {
+                    executor.submit(function, item): index
+                    for index, item in enumerate(items)
+                }
+                for future in as_completed(futures):
+                    results[futures[future]] = future.result()
+                    progress.advance(task_id)
+        else:
+            for index, item in enumerate(items):
+                results[index] = function(item)
+                progress.advance(task_id)
+        return results
+
+    def find(target):
+        """Files and folders of an identifier, with the folder they were found in."""
+        return [
+            (path, root)
+            for root in roots
+            for path in _find_bids_matches(root, target[1], top_names[root])
+        ]
+
+    def remove(item):
+        """Remove a file or folder. Returns the error message, or None."""
+        path, root = item
+        try:
+            if os.path.isdir(path) and not os.path.islink(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError as error:
+            return str(error)
+
+        # Remove the folders left empty, up to the folder that was searched.
+        # Another thread can be removing the same folders
+        parent = os.path.dirname(path)
+        while parent != root:
+            try:
+                if os.listdir(parent):
+                    break
+                os.rmdir(parent)
+            except OSError:
+                break
+            parent = os.path.dirname(parent)
+        return None
+
+    with progress:
+        found = run(find, targets, "Searching the IDs")
+
+        to_remove = {}  # path -> folder where it was searched
+        for (full_id, _), paths in zip(targets, found, strict=True):
+            if not paths:
+                progress.console.print(f"[yellow]Nothing found for {full_id}")
+            for path, root in paths:
+                to_remove.setdefault(path, root)
+
+        # A path inside a folder that is removed too goes with it
+        def is_inside_another(path, root):
+            parent = os.path.dirname(path)
+            while parent != root and len(parent) > len(root):
+                if parent in to_remove:
+                    return True
+                parent = os.path.dirname(parent)
+            return False
+
+        items = [
+            (path, root)
+            for path, root in to_remove.items()
+            if not is_inside_another(path, root)
+        ]
+
+        if simulate:
+            errors = [None] * len(items)
+        else:
+            errors = run(remove, items, "Removing")
+
+    removed = []
+    for (path, _), error in zip(items, errors, strict=True):
+        if error is None:
+            removed.append(path)
+        else:
+            console.print(f"[yellow]Could not remove {path}: {error}")
+
+    action = "Would remove" if simulate else "Removed"
+    console.print(f"{action} {len(removed)} files and folders.")
+
+    return removed
 
 
 ####################################################################################################
