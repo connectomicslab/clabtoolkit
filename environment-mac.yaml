@@ -80,6 +80,7 @@ dependencies:
           - babel
           - bctpy
           - beautifulsoup4
+          - black
           - bleach
           - brotli
           - cachebox
@@ -143,6 +144,7 @@ dependencies:
           - more-itertools
           - msgpack
           - multidict
+          - mypy
           - mypy-extensions
           - myst-parser
           - nbclient
@@ -161,8 +163,10 @@ dependencies:
           - pandocfilters
           - pillow
           - pip
+          - plotly
           - pluggy
           - pooch
+          - pre-commit
           - prometheus-client
           - propcache
           - pycparser
@@ -173,6 +177,8 @@ dependencies:
           - pygments
           - pyparsing
           - pytest
+          - pytest-cov
+          - pytest-xdist
           - python-json-logger
           - pytz
           - pyvista[jupyter]
@@ -185,6 +191,7 @@ dependencies:
           - rich
           - roman-numerals-py
           - rpds-py
+          - ruff
           - scikit-image
           - scikit-learn
           - scipy
@@ -206,11 +213,14 @@ dependencies:
           - sphinxcontrib-jsmath
           - sphinxcontrib-qthelp
           - sphinxcontrib-serializinghtml
+          - streamlit
           - tabulate
+          - termcolor
           - terminado
           - threadpoolctl
           - tifffile
           - tinycss2
+          - tox
           - tqdm
           - trame
           - trame-client

@@ -9,6 +9,7 @@ abstract: >-
 version: 0.6.4
 date-released: 2026-12-01
 license: Apache-2.0
+doi: "10.5281/zenodo.24717598"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.23540587"

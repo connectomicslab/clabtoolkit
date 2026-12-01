@@ -78,6 +78,7 @@ dependencies:
           - bctpy
           - beautifulsoup4
           - binaryornot
+          - black
           - bleach
           - blinker
           - brotli
@@ -156,6 +157,7 @@ dependencies:
           - msgpack
           - multidict
           - mycolorpy
+          - mypy
           - mypy-extensions
           - myst-parser
           - narwhals
@@ -194,8 +196,10 @@ dependencies:
           - pillow
           - pingouin
           - pip
+          - plotly
           - pluggy
           - pooch
+          - pre-commit
           - prometheus-client
           - propcache
           - protobuf
@@ -212,6 +216,8 @@ dependencies:
           - pyparsing
           - pyproject-hooks
           - pytest
+          - pytest-cov
+          - pytest-xdist
           - python-json-logger
           - python-multipart
           - python-slugify
@@ -260,6 +266,7 @@ dependencies:
           - sympy
           - tabulate
           - tenacity
+          - termcolor
           - terminado
           - text-unidecode
           - threadpoolctl
@@ -268,6 +275,7 @@ dependencies:
           - tokenizers
           - toml
           - tomlkit
+          - tox
           - tqdm
           - trame
           - trame-client
