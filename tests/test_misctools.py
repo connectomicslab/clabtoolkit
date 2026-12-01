@@ -601,7 +601,8 @@ class TestCopyFilesBySuffix:
 
     @staticmethod
     def rel(paths, base):
-        return sorted(os.path.relpath(p, base) for p in paths)
+        # POSIX separators, so the expected paths are the same on Windows
+        return sorted(Path(os.path.relpath(p, base)).as_posix() for p in paths)
 
     def test_copies_by_suffix_keeping_structure(self, src, tmp_path):
         dst = tmp_path / "dst"
