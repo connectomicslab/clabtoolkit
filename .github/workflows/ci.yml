@@ -71,7 +71,13 @@ jobs:
         sudo apt-get update
         # libgl1-mesa-glx was dropped in Ubuntu 24.04; libgl1 replaces it.
         sudo apt-get install -y libgl1 libglx-mesa0 xvfb
-    
+
+    # VTK needs an OpenGL context to render (OrthoViewer screenshots): Xvfb with
+    # Mesa on Linux and Mesa's software OpenGL on Windows. Without it the
+    # rendering tests crash the interpreter (segfault / access violation).
+    - name: Set up a headless display
+      uses: pyvista/setup-headless-display-action@v5
+
     - name: Install dependencies
       run: |
         python -m pip install --upgrade pip

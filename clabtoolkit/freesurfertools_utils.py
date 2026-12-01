@@ -1971,4 +1971,4 @@ document.getElementById('print-button').addEventListener('click', function () {{
 </script>
 </body>
 </html>
-"""
+"""  # nosec B608 - an HTML page, not SQL (a label says "Select")
