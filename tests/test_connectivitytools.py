@@ -1,5 +1,6 @@
 """Tests for clabtoolkit.connectivitytools."""
 
+import os
 import warnings
 
 import h5py
@@ -248,6 +249,35 @@ class TestCsv:
             Connectome.from_csv(csv_file, region_names=["a"])
         with pytest.raises(ValueError, match="Affine"):
             Connectome.from_csv(csv_file, affine=np.eye(3))
+
+    @pytest.mark.parametrize(
+        "filename, delimiter",
+        [
+            ("matrix.tsv", "\t"),
+            ("matrix.txt", "\t"),
+            ("matrix.csv", ";"),
+            ("matrix.txt", " "),
+        ],
+    )
+    def test_other_delimiters_are_detected(self, tmp_path, matrix, filename, delimiter):
+        path = os.path.join(tmp_path, filename)
+        np.savetxt(path, matrix, delimiter=delimiter, header="comment line")
+        conn = Connectome.from_csv(path)
+        assert np.allclose(conn.matrix, matrix) and conn.n_regions == 6
+
+    def test_explicit_delimiter(self, tmp_path, matrix):
+        path = os.path.join(tmp_path, "matrix.dat")
+        np.savetxt(path, matrix, delimiter="|")
+        conn = Connectome.from_csv(path, delimiter="|")
+        assert np.allclose(conn.matrix, matrix)
+
+    @pytest.mark.parametrize("filename", ["matrix.csv", "matrix.tsv", "matrix.TXT"])
+    def test_constructor_reads_text_files(self, tmp_path, matrix, filename):
+        path = os.path.join(tmp_path, filename)
+        np.savetxt(path, matrix, delimiter="\t" if "csv" not in filename else ",")
+        conn = Connectome(path, region_names=[f"r{i}" for i in range(6)])
+        assert np.allclose(conn.matrix, matrix) and conn.name == "matrix"
+        assert conn.region_names[0] == "r0"
 
 
 class TestCsr:
@@ -1179,6 +1209,39 @@ class TestPlotMatrix:
     def test_requires_a_matrix(self, tmp_path):
         with pytest.raises(ValueError, match="No connectivity matrix"):
             Connectome().plot_matrix(save_path=tmp_path / "matrix.png")
+
+    @staticmethod
+    def color_limits():
+        return plt.gcf().axes[0].images[0].get_clim()
+
+    @pytest.mark.parametrize("cmap", ["RdBu_r", "coolwarm", "seismic_r", "PiYG"])
+    def test_diverging_cmap_is_centered_at_zero(self, known, cmap):
+        known.plot_matrix(figsize=(3, 3), cmap=cmap)
+        assert np.allclose(self.color_limits(), (-0.9, 0.9))
+
+    def test_diverging_colormap_object_is_centered_at_zero(self, known):
+        known.plot_matrix(figsize=(3, 3), cmap=matplotlib.colormaps["bwr"])
+        assert np.allclose(self.color_limits(), (-0.9, 0.9))
+
+    def test_positive_matrix_with_diverging_cmap_is_centered(self, matrix):
+        Connectome(matrix).plot_matrix(figsize=(3, 3), cmap="RdBu_r")
+        top = matrix.max()
+        assert np.allclose(self.color_limits(), (-top, top))
+
+    def test_sequential_cmap_uses_the_data_range(self, known):
+        known.plot_matrix(figsize=(3, 3), cmap="viridis")
+        assert np.allclose(self.color_limits(), (-0.7, 0.9))
+
+    def test_center_zero_overrides_the_detection(self, known):
+        known.plot_matrix(figsize=(3, 3), cmap="viridis", center_zero=True)
+        assert np.allclose(self.color_limits(), (-0.9, 0.9))
+        plt.close("all")
+        known.plot_matrix(figsize=(3, 3), cmap="RdBu_r", center_zero=False)
+        assert np.allclose(self.color_limits(), (-0.7, 0.9))
+
+    def test_all_zero_matrix_with_diverging_cmap(self):
+        Connectome(np.zeros((3, 3))).plot_matrix(figsize=(3, 3), cmap="RdBu_r")
+        assert np.all(np.isfinite(self.color_limits()))
 
 
 ####################################################################################################
