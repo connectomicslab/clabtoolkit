@@ -5,9 +5,11 @@ regional analysis, and atlas-based processing capabilities.
 import copy
 import os
 import tempfile
+import textwrap
 import warnings
 from datetime import datetime
 from pathlib import Path
+from collections import Counter
 
 import h5py
 import nibabel as nib
@@ -33,6 +35,9 @@ from . import imagetools as cltimg
 from . import misctools as cltmisc
 from . import surfacetools as cltsurf
 from .pointstools import PointsCloud
+
+WM_OFFSET = 3000
+HEMIS = ("lh", "rh")
 
 
 ####################################################################################################
@@ -287,6 +292,13 @@ class Parcellation:
 
         # Ensure required attributes exist and adjust to data
         self._ensure_attributes()
+        if not hasattr(self, "_unused_table_entries"):
+            in_data = set(_nonzero_labels(self.data).tolist())
+            self._unused_table_entries = {
+                int(c): str(n)
+                for c, n in zip(self.index, self.name, strict=False)
+                if int(c) not in in_data and int(c) != 0
+            }
         self.adjust_values()
 
         # Set dimensional properties
@@ -913,6 +925,35 @@ class Parcellation:
                 Region names whose index codes do not appear in the data.
                 These are defined but unused regions.
 
+            - 'data_n_regions' : int or None
+                Number of distinct non-zero labels in the volume data.
+
+            - 'data_min_label' : int or None
+                Minimum non-zero label in the volume data.
+
+            - 'data_max_label' : int or None
+                Maximum label in the volume data.
+
+            - 'labels_not_in_data' : list of int
+                Codes of the color table entries absent from the data, in the same
+                order as 'regions_not_in_data'. They include the entries dropped
+                when the color table was loaded.
+
+            - 'data_pairing_problems' : list of tuple
+                ``(code, name, message)`` for each label of the data named
+                ``ctx-<hemi>-X`` whose ``wm-<hemi>-X`` pair has no voxels in the
+                data, and the other way around.
+
+            - 'symmetry_problems' : list of tuple
+                ``(code, name, message)`` for each label of the data with ``-lh-``
+                in its name whose ``-rh-`` counterpart has no voxels in the data,
+                and the other way around.
+
+            - 'consistency_problems' : list of str
+                Messages returned by :meth:`check_parcellation` (among others, the
+                ``wm-<hemi>-X`` regions without their ``ctx-<hemi>-X`` pair).
+                Empty when the parcellation is consistent.
+
         Examples
         --------
         >>> parc = Parcellation('sub-01_space-MNI_atlas-Schaefer_desc-400Parcels.nii.gz')
@@ -940,7 +981,7 @@ class Parcellation:
         ╚════════════════════════════════════════════════════════════════╝
         """
 
-        WIDTH = 64  # inner content width (between the ║ borders)
+        WIDTH = 96  # inner content width (between the ║ borders)
 
         def _row(content: str) -> None:
             """Print a single bordered row, left-justified."""
@@ -963,6 +1004,13 @@ class Parcellation:
             "opacity_range": None,
             "labels_not_in_table": [],
             "regions_not_in_data": [],
+            "data_n_regions": None,
+            "data_min_label": None,
+            "data_max_label": None,
+            "labels_not_in_data": [],
+            "data_pairing_problems": [],
+            "symmetry_problems": [],
+            "consistency_problems": [],
         }
 
         # Color-table stats
@@ -976,6 +1024,14 @@ class Parcellation:
             except Exception:
                 pass
 
+        # Volume data stats (from the data, not from the color table)
+        if getattr(self, "data", None) is not None:
+            data_labels = _nonzero_labels(self.data)
+            info["data_n_regions"] = int(len(data_labels))
+            if len(data_labels) > 0:
+                info["data_min_label"] = int(data_labels[0])
+                info["data_max_label"] = int(data_labels[-1])
+
         # Label consistency checks (only when both data and index exist)
         if (
             hasattr(self, "data")
@@ -988,16 +1044,52 @@ class Parcellation:
 
             info["labels_not_in_table"] = sorted(data_codes - table_codes)
 
-            missing_in_data = sorted(table_codes - data_codes)
-            if hasattr(self, "name") and self.name is not None:
-                idx_to_name = {
-                    int(c): n for c, n in zip(self.index, self.name, strict=False)
-                }
+            # The entries of the color table file absent from the volume were dropped
+            # when it was loaded, so they are recovered from the record kept then
+            code_names = dict(getattr(self, "_unused_table_entries", {}))
+            names = getattr(self, "name", None)
+            if names is not None:
+                code_names.update(
+                    {int(c): str(n) for c, n in zip(self.index, names, strict=False)}
+                )
+            missing_in_data = sorted((table_codes | set(code_names)) - data_codes - {0})
+            if names is not None:
                 info["regions_not_in_data"] = [
-                    idx_to_name.get(c, str(c)) for c in missing_in_data
+                    code_names.get(c, str(c)) for c in missing_in_data
                 ]
             else:
                 info["regions_not_in_data"] = missing_in_data
+
+            info["labels_not_in_data"] = missing_in_data
+
+            # ctx-?h-X / wm-?h-X pairs: both must have voxels in the data
+            name_to_code = {n: c for c, n in code_names.items()}
+            for code in sorted(data_codes):
+                name = code_names.get(code, "")
+                for hemi in HEMIS:
+                    for tag, other_tag in (
+                        (f"ctx-{hemi}-", f"wm-{hemi}-"),
+                        (f"wm-{hemi}-", f"ctx-{hemi}-"),
+                    ):
+                        if name.startswith(tag):
+                            pair = other_tag + name[len(tag) :]
+                            if name_to_code.get(pair) not in data_codes:
+                                info["data_pairing_problems"].append(
+                                    (code, name, f"no {pair}")
+                                )
+
+            # Hemispheric symmetry: -lh- structures need an -rh- one and vice versa
+            for code in sorted(data_codes):
+                name = code_names.get(code, "")
+                for tag, other_tag in (("-lh-", "-rh-"), ("-rh-", "-lh-")):
+                    if tag in name:
+                        pair = name.replace(tag, other_tag)
+                        if name_to_code.get(pair) not in data_codes:
+                            info["symmetry_problems"].append((code, name, f"no {pair}"))
+
+            # Pairing of the ctx-?h-X and wm-?h-X regions and table consistency
+            if getattr(self, "name", None) is not None:
+                info["consistency_problems"] = self.check_parcellation()
 
         # ── Print ─────────────────────────────────────────────────────────────────
         if verbose:
@@ -1006,8 +1098,20 @@ class Parcellation:
             def _trunc(s: str, max_w: int) -> str:
                 return s if len(s) <= max_w else "..." + s[-(max_w - 3) :]
 
+            # Helper: print a list as wrapped rows so that no item is hidden
+            def _wrapped(label: str, items: list) -> None:
+                head = f"      ↳ {label} " if label else "      ↳ "
+                lines = textwrap.wrap(
+                    ", ".join(str(v) for v in items),
+                    width=WIDTH - len(head),
+                    break_long_words=True,
+                )
+                for k, line in enumerate(lines):
+                    _row((head if k == 0 else " " * len(head)) + line)
+
             print("╔" + "═" * WIDTH + "╗")
             _row("  PARCELLATION INFO".center(WIDTH))
+            _row("(also as a dict: info = parc.get_info())".center(WIDTH))
             print("╠" + "═" * WIDTH + "╣")
 
             # — Identification ————————————————————————————————————————————————
@@ -1030,13 +1134,15 @@ class Parcellation:
                 _row("    Dimensions  :          N/A")
 
             if info["voxel_size"] is not None:
-                dim_str = " x ".join(str(d) for d in info["voxel_size"])
+                dim_str = " x ".join(
+                    str(round(float(d), 5)) for d in info["voxel_size"]
+                )
                 _row(f"    Voxel size  : {dim_str:>20} mm")
             else:
                 _row("    Voxel size  :          N/A")
 
             if info["voxel_volume"] is not None:
-                _row(f"    Voxel volume: {info['voxel_volume']:>16.3f} mm³")
+                _row(f"    Voxel volume: {info['voxel_volume']:>16.5f} mm³")
             else:
                 _row("    Voxel volume  :          N/A")
 
@@ -1059,11 +1165,26 @@ class Parcellation:
 
             if info["opacity_range"] is not None:
                 op_str = (
-                    f"{info['opacity_range'][0]:.2f}  →  {info['opacity_range'][1]:.2f}"
+                    f"{info['opacity_range'][0]:.5f}  →  {info['opacity_range'][1]:.5f}"
                 )
                 _row(f"    Opacity     : {op_str:>20}")
             else:
                 _row("    Opacity     :          N/A")
+
+            # — Volume data ———————————————————————————————————————————————————
+            print("╠" + "═" * WIDTH + "╣")
+            _row("  VOLUME DATA")
+
+            if info["data_n_regions"] is not None:
+                _row(f"    Regions     : {info['data_n_regions']:>20,}")
+            else:
+                _row("    Regions     :          N/A")
+
+            if info["data_min_label"] is not None:
+                range_str = f"{info['data_min_label']}  →  {info['data_max_label']}"
+                _row(f"    Label range : {range_str:>20}")
+            else:
+                _row("    Label range :          N/A")
 
             # — Label consistency ——————————————————————————————————————————————
             print("╠" + "═" * WIDTH + "╣")
@@ -1074,13 +1195,31 @@ class Parcellation:
 
             _row(f"    Labels not in table   : {n_missing_table:>4}")
             if n_missing_table > 0:
-                codes_str = ", ".join(str(v) for v in info["labels_not_in_table"])
-                _row(f"      ↳ codes : {_trunc(codes_str, WIDTH - 14)}")
+                _wrapped("codes :", info["labels_not_in_table"])
 
             _row(f"    Regions not in data   : {n_missing_data:>4}")
-            if n_missing_data > 0:
-                names_str = ", ".join(str(v) for v in info["regions_not_in_data"])
-                _row(f"      ↳ names : {_trunc(names_str, WIDTH - 14)}")
+            for code, name in zip(
+                info["labels_not_in_data"], info["regions_not_in_data"], strict=False
+            ):
+                _row(f"      ↳ {_trunc(f'{code} → {name}', WIDTH - 8)}")
+
+            n_problems = len(info["consistency_problems"])
+            _row(f"    Table/ctx-wm problems   : {n_problems:>4}")
+            for problem in info["consistency_problems"]:
+                _wrapped("", [problem])
+
+            n_data_problems = len(info["data_pairing_problems"])
+            _row(f"    Data/ctx-wm problems    : {n_data_problems:>4}")
+            for code, name, msg in info["data_pairing_problems"]:
+                _row(f"      ↳ {_trunc(f'{code} → {name}: {msg}', WIDTH - 8)}")
+
+            # — Symmetry ——————————————————————————————————————————————————————
+            print("╠" + "═" * WIDTH + "╣")
+            _row("  SYMMETRY")
+            n_asym = len(info["symmetry_problems"])
+            _row(f"    Structures without a pair : {n_asym:>4}")
+            for code, name, msg in info["symmetry_problems"]:
+                _row(f"      ↳ {_trunc(f'{code} → {name}: {msg}', WIDTH - 8)}")
 
             print("╚" + "═" * WIDTH + "╝")
 
@@ -1712,6 +1851,76 @@ class Parcellation:
 
         # Close the file
         hf.close()
+
+    ###
+
+    def check_parcellation(self, offset: int = WM_OFFSET) -> list[str]:
+        """
+        Look for inconsistencies between a parcellation and its color table.
+
+        Parameters
+        ----------
+        offset : int, optional
+            Expected difference between the white matter and cortical codes.
+            Default is 3000.
+
+        Returns
+        -------
+        list of str
+            One message per problem found; empty when the parcellation is consistent.
+            The checks are: the table lists have the same length, no name or code
+            is repeated, every code of the volume is in the table, and every
+            ``wm-<hemi>-X`` region has a ``ctx-<hemi>-X`` region and its code plus
+            ``offset``.
+        """
+        problems = []
+        names, codes = list(self.name), [int(c) for c in self.index]
+
+        lengths = {
+            attr: len(getattr(self, attr))
+            for attr in ("index", "name", "color", "opacity")
+            if getattr(self, attr, None) is not None
+        }
+        if len(set(lengths.values())) > 1:
+            problems.append(f"The color table lists have different lengths: {lengths}")
+            return problems
+
+        repeated_names = sorted(n for n, k in Counter(names).items() if k > 1)
+        if repeated_names:
+            problems.append(f"Repeated region names: {repeated_names[:10]}")
+        repeated_codes = sorted(c for c, k in Counter(codes).items() if k > 1)
+        if repeated_codes:
+            problems.append(f"Repeated region codes: {repeated_codes[:10]}")
+
+        in_volume = np.unique(self.data)
+        missing = sorted(set(in_volume[in_volume != 0].tolist()) - set(codes))
+        if missing:
+            problems.append(
+                f"Codes in the volume without a color table entry: {missing[:10]}"
+            )
+
+        code_of = dict(zip(names, codes, strict=True))
+        for hemi in HEMIS:
+            wm_tag, ctx_tag = f"wm-{hemi}-", f"ctx-{hemi}-"
+            wm_names = [n for n in names if n.startswith(wm_tag)]
+            no_ctx = [n for n in wm_names if ctx_tag + n[len(wm_tag) :] not in code_of]
+            if no_ctx:
+                problems.append(
+                    f"{len(no_ctx)} {wm_tag}X region(s) without a {ctx_tag}X region: "
+                    f"{no_ctx[:10]}"
+                )
+            wrong = [
+                f"{n} ({code_of[n]} instead of {code_of[ctx_tag + n[len(wm_tag):]] + offset})"
+                for n in wm_names
+                if n not in no_ctx
+                and code_of[n] != code_of[ctx_tag + n[len(wm_tag) :]] + offset
+            ]
+            if wrong:
+                problems.append(
+                    f"{len(wrong)} {wm_tag}X region(s) without the code of {ctx_tag}X + "
+                    f"{offset}: {wrong[:10]}"
+                )
+        return problems
 
     ####################################################################################################
     def prepare_for_connectomics(
@@ -4309,6 +4518,14 @@ class Parcellation:
             self.headerlines = col_dict["headerlines"]
         else:
             self.headerlines = []
+
+        # Keep what adjust_values drops, to report it in get_info
+        in_data = set(_nonzero_labels(self.data).tolist())
+        self._unused_table_entries = {
+            int(c): str(n)
+            for c, n in zip(self.index, self.name, strict=False)
+            if int(c) not in in_data and int(c) != 0
+        }
 
         self.adjust_values()
         self.parc_range()

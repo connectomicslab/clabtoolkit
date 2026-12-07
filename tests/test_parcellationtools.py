@@ -218,6 +218,37 @@ class TestAccessors:
         assert named.get_info(verbose=False)["dim"] == (10, 10, 10)
         assert capsys.readouterr().out == ""
 
+    def test_get_info_gm_jumps_and_ctx_wm_pairs(self, named, capsys):
+        named.data[:] = 0
+        named.data[0, 0, :4] = [1, 2, 5, 3002]
+        named.index = [1, 2, 3, 5, 3002]
+        named.name = ["ctx-lh-a", "ctx-lh-b", "ctx-lh-gap", "ctx-lh-c", "wm-lh-zzz"]
+        named.color = ["#000000"] * 5
+        named.opacity = [1.0] * 5
+        info = named.get_info()
+        out = capsys.readouterr().out
+        assert info["labels_not_in_data"] == [3]
+        assert info["data_n_regions"] == 4
+        assert (info["data_min_label"], info["data_max_label"]) == (1, 3002)
+        assert "VOLUME DATA" in out
+        assert info["data_pairing_problems"] == [
+            (1, "ctx-lh-a", "no wm-lh-a"),
+            (2, "ctx-lh-b", "no wm-lh-b"),
+            (5, "ctx-lh-c", "no wm-lh-c"),
+            (3002, "wm-lh-zzz", "no ctx-lh-zzz"),
+        ]
+        assert "Data/ctx-wm problems" in out
+        assert info["symmetry_problems"] == [
+            (1, "ctx-lh-a", "no ctx-rh-a"),
+            (2, "ctx-lh-b", "no ctx-rh-b"),
+            (5, "ctx-lh-c", "no ctx-rh-c"),
+            (3002, "wm-lh-zzz", "no wm-rh-zzz"),
+        ]
+        assert "SYMMETRY" in out
+        assert info["regions_not_in_data"] == ["ctx-lh-gap"]
+        assert any("wm-lh-X" in p for p in info["consistency_problems"])
+        assert "3 → ctx-lh-gap" in out
+
     def test_get_regions_info(self, named):
         df = named.get_regions_info()
         assert df["nvoxels"].tolist() == [27, 27, 27, 2]
@@ -417,7 +448,7 @@ class TestRelabeling:
     def test_replace_labels_forms(self, named):
         assert named.replace_labels("1-2", 20).index == [3, 4, 20]
         assert named.replace_labels(np.array([3, 4]), [30, 40]).index == [20, 30, 40]
-        with pytest.warns(UserWarning, match="is present in the data"):
+        with pytest.warns(UserWarning, match="is present"):
             named.replace_labels({99: 5})
 
     def test_replace_labels_errors(self, named):
