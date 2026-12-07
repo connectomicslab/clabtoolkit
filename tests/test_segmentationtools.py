@@ -138,6 +138,17 @@ def run(paths, **kwargs):
     )
 
 
+def assert_inverse_chain(cmd):
+    """The atlas goes from the template (fixed) to the subject (moving) space: the
+    inverse of "-t warp -t affine" undoes the affine first, then the warp."""
+    transforms = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-t"]
+    assert len(transforms) == 2
+    assert transforms[0].startswith("[") and transforms[0].endswith(
+        "_desc-affine_xfm.mat,1]"
+    )
+    assert transforms[1].endswith("_desc-iwarp_xfm.nii.gz")
+
+
 class TestAbasedParcellation:
     def test_returns_output_path_and_creates_folders(self, ants, paths):
         assert run(paths) == paths["out"]
@@ -175,11 +186,7 @@ class TestAbasedParcellation:
         assert cmd[cmd.index("-n") + 1] == "BSpline"
         assert cmd[cmd.index("-i") + 1] == paths["atlas"]
         assert cmd[cmd.index("-r") + 1] == paths["t1"]  # subject T1 is the reference
-        transforms = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-t"]
-        assert transforms[0].endswith("_desc-iwarp_xfm.nii.gz")
-        assert transforms[1].startswith("[") and transforms[1].endswith(
-            "_desc-affine_xfm.mat,1]"
-        )
+        assert_inverse_chain(cmd)
 
     def test_spam_does_not_write_lookup_tables(self, ants, paths):
         run(paths, atlas_type="spam")
@@ -192,6 +199,7 @@ class TestAbasedParcellation:
         cmd = ants.call("antsApplyTransforms")
         assert cmd[cmd.index("-n") + 1] == "NearestNeighbor"
         assert "-e" not in cmd
+        assert_inverse_chain(cmd)
         out_dir = Path(paths["out"]).parent
         stem = "sub-01_atlas-sim_dseg"
         assert (out_dir / f"{stem}.lut").is_file()

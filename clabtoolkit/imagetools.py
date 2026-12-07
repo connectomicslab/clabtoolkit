@@ -1336,6 +1336,72 @@ def reorient_image(
 ############                                                                            ############
 ####################################################################################################
 ####################################################################################################
+def get_ants_transform_files(xfm_output: str | Path) -> tuple[str, str, str]:
+    """
+    Get the filenames of the affine, warp and inverse warp of an ANTs registration.
+
+    The transformations are named following the clabtoolkit convention:
+    ``<name>_desc-affine_xfm.mat`` (or ``<name>_desc-rigid_xfm.mat`` for a rigid
+    registration), ``<name>_desc-warp_xfm.nii.gz`` and ``<name>_desc-iwarp_xfm.nii.gz``.
+    The files are not required to exist.
+
+    Parameters
+    ----------
+    xfm_output : str or Path
+        Any of the transformation files, or their common name without the
+        ``_desc-`` entity and the ``_xfm`` suffix (e.g. ``/xfm/sub-01_from-T1w_to-dwi``).
+
+    Returns
+    -------
+    tuple of str
+        Filenames of the affine, the warp and the inverse warp, in that order. The
+        affine is the ``desc-affine`` file, or the ``desc-rigid`` one when only that
+        exists. If xfm_output is the ``desc-rigid`` file, that file is preferred.
+
+    Examples
+    --------
+    >>> get_ants_transform_files("/xfm/sub-01_from-T1w_to-dwi")
+    ('/xfm/sub-01_from-T1w_to-dwi_desc-affine_xfm.mat',
+     '/xfm/sub-01_from-T1w_to-dwi_desc-warp_xfm.nii.gz',
+     '/xfm/sub-01_from-T1w_to-dwi_desc-iwarp_xfm.nii.gz')
+    """
+
+    stransf_dir = os.path.dirname(str(xfm_output))
+    stransf_name = os.path.basename(str(xfm_output))
+
+    if stransf_name.endswith(".nii.gz"):
+        stransf_name = stransf_name[:-7]
+    elif stransf_name.endswith(".nii") or stransf_name.endswith(".mat"):
+        stransf_name = stransf_name[:-4]
+
+    if stransf_name.endswith("_xfm"):
+        stransf_name = stransf_name[:-4]
+
+    def with_desc(desc: str) -> str:
+        if "_desc-" in stransf_name:
+            name = cltbids.replace_entity_value(stransf_name, {"desc": desc})
+        else:
+            name = stransf_name + "_desc-" + desc
+        return os.path.join(stransf_dir, name + "_xfm")
+
+    # The linear part may come from an affine or a rigid registration
+    linear_descs = ["affine", "rigid"]
+    if cltbids.str2entity(stransf_name).get("desc") == "rigid":
+        linear_descs.reverse()
+
+    linear_files = [with_desc(desc) + ".mat" for desc in linear_descs]
+    affine_transf = next(
+        (f for f in linear_files if os.path.isfile(f)), linear_files[0]
+    )
+
+    return (
+        affine_transf,
+        with_desc("warp") + ".nii.gz",
+        with_desc("iwarp") + ".nii.gz",
+    )
+
+
+####################################################################################################
 def apply_multi_transf(
     in_image: str,
     out_image: str,
@@ -1422,31 +1488,7 @@ def apply_multi_transf(
     if not os.path.isdir(out_path):
         os.makedirs(out_path)
 
-    ######## -- Registration to the template space  ------------ #
-    # Creating spatial transformation folder
-    stransf_dir = Path(os.path.dirname(xfm_output))
-    stransf_name = os.path.basename(xfm_output)
-
-    if stransf_name.endswith(".nii.gz"):
-        stransf_name = stransf_name[:-7]
-    elif stransf_name.endswith(".nii") or stransf_name.endswith(".mat"):
-        stransf_name = stransf_name[:-4]
-
-    if stransf_name.endswith("_xfm"):
-        stransf_name = stransf_name[:-4]
-
-    if "_desc-" in stransf_name:
-        affine_name = cltbids.replace_entity_value(stransf_name, {"desc": "affine"})
-        nl_name = cltbids.replace_entity_value(stransf_name, {"desc": "warp"})
-        invnl_name = cltbids.replace_entity_value(stransf_name, {"desc": "iwarp"})
-    else:
-        affine_name = stransf_name + "_desc-affine"
-        nl_name = stransf_name + "_desc-warp"
-        invnl_name = stransf_name + "_desc-iwarp"
-
-    affine_transf = os.path.join(stransf_dir, affine_name + "_xfm.mat")
-    nl_transf = os.path.join(stransf_dir, nl_name + "_xfm.nii.gz")
-    invnl_transf = os.path.join(stransf_dir, invnl_name + "_xfm.nii.gz")
+    affine_transf, nl_transf, invnl_transf = get_ants_transform_files(xfm_output)
 
     # Check if out_image is not computed and overwrite is True
     if not os.path.isfile(out_image) or overwrite:
@@ -1461,11 +1503,12 @@ def apply_multi_transf(
 
         if os.path.isfile(invnl_transf) and os.path.isfile(nl_transf):
             if invert:
+                # The inverse of "-t warp -t affine" undoes the affine first
                 bashargs_transforms = [
                     "-t",
-                    invnl_transf,
-                    "-t",
                     "[" + affine_transf + ",1]",
+                    "-t",
+                    invnl_transf,
                 ]
             else:
                 bashargs_transforms = ["-t", nl_transf, "-t", affine_transf]

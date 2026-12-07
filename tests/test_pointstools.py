@@ -2,6 +2,9 @@
 
 import contextlib
 import io
+import os
+import shutil
+import subprocess
 import warnings
 
 import numpy as np
@@ -9,8 +12,17 @@ import pandas as pd
 import pytest
 
 import clabtoolkit.freesurfertools as cltfree
+import clabtoolkit.imagetools as cltimg
 import clabtoolkit.pointstools as cltpts
 from clabtoolkit.pointstools import PointsCloud
+
+from .ants_utils import (
+    ITK_MATRIX,
+    ITK_TRANSLATION,
+    image_centroid,
+    save_ants_transforms,
+    save_blob,
+)
 
 # Six points, one per region
 POINTS = np.array(
@@ -1151,3 +1163,71 @@ class TestSmoothCurveCoordinates:
             == np.float32
         )
         assert cltpts.smooth_curve_coordinates(curve).dtype == np.float64
+
+
+####################################################################################################
+# Moving points with ANTs transformations
+####################################################################################################
+@pytest.mark.skipif(
+    shutil.which("antsApplyTransformsToPoints") is None, reason="ANTs is not installed"
+)
+class TestApplyAntsTransformsToPoints:
+    def test_affine_only(self, tmp_path):
+        xfm = save_ants_transforms(str(tmp_path), with_warp=False)
+        lps = np.array([-1.0, -1.0, 1.0])
+
+        # From the fixed to the moving space the points follow the ITK affine
+        moved = cltpts.apply_ants_transforms_to_points(POINTS, xfm, invert=True)
+        expected = ((POINTS * lps) @ ITK_MATRIX.T + ITK_TRANSLATION) * lps
+        np.testing.assert_allclose(moved, expected, atol=1e-4)
+
+        # And back with its inverse
+        back = cltpts.apply_ants_transforms_to_points(moved, xfm)
+        np.testing.assert_allclose(back, POINTS, atol=1e-4)
+
+    def test_rigid_transform(self, tmp_path):
+        """A rigid registration is found from the common name of the transforms."""
+        xfm = save_ants_transforms(str(tmp_path), with_warp=False, linear="rigid")
+        lps = np.array([-1.0, -1.0, 1.0])
+
+        moved = cltpts.apply_ants_transforms_to_points(POINTS, xfm, invert=True)
+        expected = ((POINTS * lps) @ ITK_MATRIX.T + ITK_TRANSLATION) * lps
+        np.testing.assert_allclose(moved, expected, atol=1e-4)
+
+    def test_round_trip_with_the_warp(self, tmp_path):
+        xfm = save_ants_transforms(str(tmp_path))
+        moved = cltpts.apply_ants_transforms_to_points(POINTS, xfm, invert=True)
+        assert not np.allclose(moved, POINTS)
+        back = cltpts.apply_ants_transforms_to_points(moved, xfm)
+        np.testing.assert_allclose(back, POINTS, atol=1e-3)
+
+    def test_points_follow_the_images(self, tmp_path):
+        """A point moves to where the image resampled with the same transforms puts it."""
+        xfm = save_ants_transforms(str(tmp_path))
+        affine, warp, _ = cltimg.get_ants_transform_files(xfm)
+
+        # A Gaussian blob in the moving image, resampled into the fixed space
+        point = np.array([10.0, -6.0, 8.0])
+        moving = os.path.join(str(tmp_path), "moving.nii.gz")
+        fixed = os.path.join(str(tmp_path), "fixed.nii.gz")
+        save_blob(moving, point)
+        subprocess.run(
+            ["antsApplyTransforms", "-d", "3", "-i", moving, "-r", moving]
+            + ["-o", fixed, "-n", "Linear", "-t", warp, "-t", affine],
+            check=True,
+            stdout=subprocess.PIPE,
+        )
+        centroid = image_centroid(fixed)
+
+        moved = cltpts.apply_ants_transforms_to_points(point, xfm)
+        assert moved.shape == (1, 3)
+        np.testing.assert_allclose(moved[0], centroid, atol=0.3)
+
+    def test_errors(self, tmp_path):
+        xfm = save_ants_transforms(str(tmp_path), with_warp=False)
+        with pytest.raises(ValueError, match="shape"):
+            cltpts.apply_ants_transforms_to_points(np.zeros((4, 2)), xfm)
+        with pytest.raises(FileNotFoundError):
+            cltpts.apply_ants_transforms_to_points(
+                POINTS, os.path.join(str(tmp_path), "missing")
+            )
