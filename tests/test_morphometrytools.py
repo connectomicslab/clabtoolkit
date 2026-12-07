@@ -355,6 +355,23 @@ class TestStatsFromVector:
             3.0,
         ]
 
+    def test_nan_values_are_ignored(self):
+        result = cltmorph.stats_from_vector(
+            [np.nan, 1, 2, np.nan, 6], ["mean", "median", "min", "max", "count", "sum"]
+        )
+        assert result == [3.0, 2.0, 1.0, 6.0, 3.0, 9.0]
+
+    def test_nan_values_are_ignored_with_zeros_kept(self):
+        result = cltmorph.stats_from_vector(
+            [np.nan, 0, 3], ["mean", "count"], nonzeros_only=False
+        )
+        assert result == [1.5, 2.0]
+
+    def test_all_nan_input_is_like_an_empty_input(self):
+        result = cltmorph.stats_from_vector([np.nan, np.nan], ["mean", "count", "sum"])
+        assert np.isnan(result[0])
+        assert result[1:] == [0.0, 0.0]
+
     def test_multidimensional_input_is_flattened(self):
         assert cltmorph.stats_from_vector(np.arange(6).reshape(2, 3), ["sum"]) == [15.0]
 
@@ -379,9 +396,6 @@ class TestStatsFromVector:
             [0, 0, 0], ["mean", "count"], nonzeros_only=False
         )
         assert result == [0.0, 3.0]
-
-    def test_nan_propagates(self):
-        assert np.isnan(cltmorph.stats_from_vector([1, np.nan], ["mean"])[0])
 
     def test_unsupported_statistic_is_rejected(self):
         with pytest.raises(ValueError, match="Unsupported statistics: variance"):

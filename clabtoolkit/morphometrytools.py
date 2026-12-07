@@ -1720,9 +1720,10 @@ def stats_from_vector(
     Returns
     -------
     list of float
-        Statistics in the requested order. For an empty input (or an all-zero
-        input with nonzeros_only=True), "count" and "sum" are 0; the other
-        statistics are NaN for an empty input and 0 for an all-zero input.
+        Statistics in the requested order, computed without the NaN values. For an
+        empty (or all-NaN) input, or an all-zero input with nonzeros_only=True,
+        "count" and "sum" are 0; the other statistics are NaN for an empty input
+        and 0 for an all-zero input.
 
     Raises
     ------
@@ -1747,6 +1748,10 @@ def stats_from_vector(
         raise ValueError(f"Unsupported statistics: {', '.join(unsupported)}")
 
     metric_vect = np.asarray(metric_vect, dtype=np.float64).ravel()
+
+    # NaN values (e.g. vertices sampled outside the field of view of an image) would
+    # turn every statistic into NaN, so they are left out
+    metric_vect = metric_vect[~np.isnan(metric_vect)]
 
     if metric_vect.size == 0:
         return [0.0 if s in ("count", "sum") else float("nan") for s in lowercase_stats]
