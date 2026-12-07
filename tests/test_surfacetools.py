@@ -1,6 +1,7 @@
 """Tests for clabtoolkit.surfacetools."""
 
 import copy
+import os
 import warnings
 from pathlib import Path
 
@@ -1070,6 +1071,40 @@ class TestSaveAndExport:
         verts, faces = nib.freesurfer.read_geometry(str(tmp_path / "lh.pial"))
         assert np.allclose(verts, bare.get_vertices(), atol=1e-4)
         assert np.array_equal(faces, bare.get_faces())
+
+    def test_the_volume_geometry_is_kept(self, tmp_path, bare):
+        """FreeSurfer tools need the volume geometry to place the surface in space."""
+        volume_info = {
+            "head": np.array([2, 0, 20], dtype=np.int32),
+            "valid": "1  # volume info valid",
+            "filename": "orig.mgz",
+            "volume": np.array([256, 256, 256]),
+            "voxelsize": np.array([1.0, 1.0, 1.0]),
+            "xras": np.array([-1.0, 0.0, 0.0]),
+            "yras": np.array([0.0, 0.0, -1.0]),
+            "zras": np.array([0.0, 1.0, 0.0]),
+            "cras": np.array([0.5, 30.0, -30.0]),
+        }
+        source = os.path.join(str(tmp_path), "lh.white")
+        nib.freesurfer.write_geometry(
+            source, bare.get_vertices(), bare.get_faces(), volume_info=volume_info
+        )
+
+        surf = Surface(source)
+        np.testing.assert_allclose(surf.volume_info["cras"], volume_info["cras"])
+
+        saved = os.path.join(str(tmp_path), "lh.white.copy")
+        surf.save_surface(saved)
+        *_, saved_info = nib.freesurfer.read_geometry(saved, read_metadata=True)
+        assert saved_info["filename"] == "orig.mgz"
+        for key in ("volume", "voxelsize", "xras", "yras", "zras", "cras"):
+            np.testing.assert_allclose(saved_info[key], volume_info[key])
+
+    def test_no_volume_geometry(self, surf_file, tmp_path, bare):
+        assert Surface(surf_file).volume_info is None
+        gifti = os.path.join(str(tmp_path), "surf.surf.gii")
+        bare.save_surface(gifti, format="gifti")
+        assert Surface(gifti).volume_info is None
 
     def test_extension_is_added_for_pyvista_formats(self, tmp_path, bare):
         bare.save_surface(str(tmp_path / "surface"), format="ply")

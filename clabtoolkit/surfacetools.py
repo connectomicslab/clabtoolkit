@@ -56,6 +56,12 @@ class Surface:
     colortables : dict
         Dictionary storing color table information for parcellations.
 
+    volume_info : dict or None
+        Geometry of the volume a FreeSurfer surface was created from, as stored in
+        the surface file. It is written back by :meth:`export_to_freesurfer`, so
+        FreeSurfer tools can place the surface (stored in tkregister RAS) in scanner
+        space. None if the surface does not come from a FreeSurfer file.
+
     Examples
     --------
     >>> # Load from FreeSurfer surface file
@@ -175,6 +181,7 @@ class Surface:
         self.hemi = None
         self.active_scalar = "default"
         self.colortables: dict[str, dict] = {}
+        self.volume_info = None
 
         # Create the default colortable for the surface
 
@@ -308,7 +315,7 @@ class Surface:
         color = cltcol.harmonize_colors(color, output_format="rgb")
 
         # Load the surface geometry
-        self.mesh = self._read_mesh_file(self.surf)
+        self.mesh, self.volume_info = self._read_mesh_file(self.surf)
 
         # Hemisphere detection from filename. An explicit hemisphere always wins.
         if hemi is not None:
@@ -331,7 +338,7 @@ class Surface:
 
     ##############################################################################################
     @staticmethod
-    def _read_mesh_file(surface_file: str) -> pv.PolyData:
+    def _read_mesh_file(surface_file: str) -> tuple[pv.PolyData, dict | None]:
         """
         Read a surface file into a triangulated PyVista mesh.
 
@@ -350,6 +357,9 @@ class Surface:
         -------
         pv.PolyData
             Triangulated surface mesh.
+
+        dict or None
+            Volume geometry stored in a FreeSurfer surface file, or None.
 
         Raises
         ------
@@ -377,9 +387,12 @@ class Surface:
                 )
 
             faces = np.asarray(faces)
-            return pv.PolyData(
-                np.asarray(vertices, dtype=np.float32),
-                np.c_[np.full(len(faces), 3), faces],
+            return (
+                pv.PolyData(
+                    np.asarray(vertices, dtype=np.float32),
+                    np.c_[np.full(len(faces), 3), faces],
+                ),
+                None,
             )
 
         if name.endswith(tuple(Surface.PYVISTA_EXTENSIONS)):
@@ -391,8 +404,16 @@ class Surface:
                 ) from e
         else:
             try:
-                vertices, faces = nib.freesurfer.read_geometry(surface_file)
-                return pv.PolyData(vertices, np.c_[np.full(len(faces), 3), faces])
+                # Files without volume geometry make nibabel warn
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    vertices, faces, volume_info = nib.freesurfer.read_geometry(
+                        surface_file, read_metadata=True
+                    )
+                return (
+                    pv.PolyData(vertices, np.c_[np.full(len(faces), 3), faces]),
+                    dict(volume_info) or None,
+                )
             except Exception as e:
                 try:
                     mesh = pv.read(surface_file)
@@ -412,7 +433,7 @@ class Surface:
         if not mesh.is_all_triangles:
             mesh = mesh.triangulate()
 
-        return mesh
+        return mesh, None
 
     ##############################################################################################
     def load_from_arrays(
@@ -4139,6 +4160,11 @@ class Surface:
         neuroimaging workflows. The format stores only geometry data;
         additional data like parcellations are saved separately as .annot files.
 
+        FreeSurfer tools read the coordinates as tkregister RAS of the volume stored
+        in :attr:`volume_info`, which is kept from the loaded file. If the vertices
+        were moved to scanner RAS with :meth:`apply_cras`, move them back with
+        ``apply_cras(..., inverse=True)`` before exporting.
+
         Examples
         --------
         >>> surface.export_to_freesurfer("lh.pial")
@@ -4171,8 +4197,11 @@ class Surface:
         vertices = self.mesh.points
         faces = self.mesh.regular_faces
 
-        # Use nibabel to write FreeSurfer geometry
-        nib.freesurfer.write_geometry(filename, vertices, faces)
+        # Use nibabel to write FreeSurfer geometry, with the volume geometry of the
+        # source file so FreeSurfer tools place the surface in scanner space
+        nib.freesurfer.write_geometry(
+            filename, vertices, faces, volume_info=self.volume_info or ()
+        )
 
     ##############################################################################################
     def export_annotation(
