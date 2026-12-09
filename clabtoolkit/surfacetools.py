@@ -2283,11 +2283,14 @@ class Surface:
             Name of the overlay to export, as listed by :meth:`list_overlays`.
 
         filename : str or Path
-            Output file. The extension matching the chosen format is appended when
-            it is missing: '.annot' for a parcellation and '.mgh', '.mgz' or '.gii'
-            for a map, while the extensionless FreeSurfer morphometry format is
-            left untouched. For a map, the extension also selects the format
-            unless ``map_format`` is given.
+            Output file. For a parcellation, '.annot' is appended when it is
+            missing. For a map, the extension selects the format and the name is
+            used as given:
+
+            - '.mgh' or '.mgz': FreeSurfer MGH volume of shape (n_vertices, 1, 1).
+            - '.gii': GIFTI functional/shape file (e.g. ``lh.thickness.shape.gii``).
+            - Any other extension, or none: FreeSurfer binary morphometry file
+              (e.g. ``lh.thickness``).
 
         overwrite : bool, default False
             Whether to overwrite an existing file.
@@ -2295,8 +2298,8 @@ class Surface:
         Returns
         -------
         str
-            Path of the file that was written, which may differ from ``filename``
-            when an extension had to be appended.
+            Path of the file that was written. It differs from ``filename`` when
+            '.annot' was appended to the name of a parcellation.
 
         Raises
         ------
@@ -2306,8 +2309,8 @@ class Surface:
         ValueError
             If ``overlay_name`` or ``filename`` is invalid, if the overlay does not
             exist, if the overlay is not vertex-wise scalar data (colors or normals
-            cannot be exported this way), if ``map_format`` is unknown, or if the
-            file exists and ``overwrite`` is False.
+            cannot be exported this way), or if the file exists and ``overwrite``
+            is False.
 
         FileNotFoundError
             If the output directory does not exist.
@@ -2320,10 +2323,14 @@ class Surface:
 
         Notes
         -----
-        The 'curv' format is FreeSurfer's binary morphometry format, the one used
-        by files such as ``lh.thickness`` or ``lh.curv``, and it stores one float
-        per vertex without any header naming the measurement, so the meaning is
-        carried by the file name alone.
+        The FreeSurfer binary morphometry format, the one used by files such as
+        ``lh.thickness`` or ``lh.curv``, stores one float per vertex without any
+        header naming the measurement, so the meaning is carried by the file name
+        alone. Because it is the fallback, a map written to a name with an
+        unrecognized extension (e.g. ``map.txt``) is also stored in this binary
+        format.
+
+        Maps are written as float32 in every format.
 
         Colortables are exported by :meth:`export_annotation`, which works on a
         copy, so the colortable of this surface is never modified.
