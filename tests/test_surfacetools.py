@@ -398,6 +398,52 @@ class TestGeometry:
         bare.compute_normals()
         assert np.allclose(bare.get_normals(), first)
 
+    def test_outward_normals_of_inverted_faces(self, bare):
+        flipped = Surface(vertices=bare.get_vertices(), faces=bare.get_faces()[:, ::-1])
+        flipped.compute_normals()
+        assert (np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) < 0).all()
+        flipped.compute_normals(outward=True)
+        assert (np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) > 0).all()
+
+    def test_normal_of_an_isolated_vertex_is_zero(self):
+        verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [5, 5, 5]], dtype=float)
+        surf = Surface(vertices=verts, faces=np.array([[0, 1, 2]]))
+        surf.compute_normals()
+        normals = surf.get_normals()
+        assert np.allclose(normals[:3], [0, 0, 1]) and np.allclose(normals[3], 0)
+
+    def test_volume(self):
+        surf = Surface.simulate_surface("sphere", radius=10, maps=None)
+        volume = surf.get_volume(signed=True)
+        assert volume > 0
+        assert volume == pytest.approx(surf.mesh.volume)
+        assert volume == pytest.approx(4 / 3 * np.pi * 10**3, rel=0.02)
+        flipped = Surface(vertices=surf.get_vertices(), faces=surf.get_faces()[:, ::-1])
+        assert flipped.get_volume(signed=True) == pytest.approx(-volume)
+        assert flipped.get_volume() == pytest.approx(volume)
+
+    def test_edge_graph(self, bare):
+        graph = bare.get_edge_graph()
+        edges = bare.get_edges()
+        verts = bare.get_vertices()
+        assert graph.shape == (N_VERTS, N_VERTS) and graph.nnz == 2 * N_EDGES
+        assert (graph != graph.T).nnz == 0  # Symmetric
+        i, j = edges[0]
+        assert graph[i, j] == pytest.approx(np.linalg.norm(verts[i] - verts[j]))
+        binary = bare.get_edge_graph(weighted=False)
+        assert set(np.unique(binary.data)) == {1.0}
+
+    def test_edge_graph_keeps_zero_length_edges_and_isolated_vertices(self):
+        # Vertices 1 and 3 coincide; vertex 4 belongs to no face
+        verts = np.array(
+            [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0], [9, 9, 9]], dtype=float
+        )
+        surf = Surface(vertices=verts, faces=np.array([[0, 1, 2], [1, 3, 2]]))
+        graph = surf.get_edge_graph()
+        assert graph.shape == (5, 5)
+        assert 0 < graph[1, 3] < 1e-9
+        assert graph[4].nnz == 0
+
     def test_bounding_box(self):
         surf = Surface.simulate_surface("sphere", radius=10, maps=None)
         bbox = surf.get_bounding_box()
@@ -675,6 +721,27 @@ class TestScalarMaps:
         nib.save(gii, str(tmp_path / "short.shape.gii"))
         with pytest.raises(ValueError, match="number of vertices"):
             Surface(surf_file).load_scalar_maps(tmp_path / "short.shape.gii")
+
+    @pytest.mark.parametrize("ext", ["mgh", "mgz"])
+    def test_load_from_mgh_map_file(self, tmp_path, sphere, surf_file, ext):
+        map_file = tmp_path / f"lh.thickness.{ext}"
+        sphere.export_map("thickness", str(map_file))
+        surf = Surface(surf_file)
+        surf.load_scalar_maps(map_file)  # name taken from the file name
+        assert surf.list_overlays()["thickness"] == "scalar"
+        assert np.allclose(
+            surf.mesh.point_data["thickness"],
+            sphere.mesh.point_data["thickness"],
+            atol=1e-5,
+        )
+        surf.load_scalar_maps(str(map_file), maps_names="Thick")
+        assert "Thick" in surf.list_overlays()
+
+    def test_mgh_map_with_wrong_vertex_count(self, tmp_path, surf_file):
+        img = nib.MGHImage(np.zeros((N_VERTS - 1, 1, 1), dtype=np.float32), np.eye(4))
+        nib.save(img, str(tmp_path / "short.mgh"))
+        with pytest.raises(ValueError, match="number of vertices"):
+            Surface(surf_file).load_scalar_maps(tmp_path / "short.mgh")
 
     def test_vertexwise_numpy_array(self, bare):
         values = np.linspace(0, 1, N_VERTS)
@@ -1207,6 +1274,16 @@ class TestSaveAndExport:
         assert Path(file).is_file()
         values = nib.freesurfer.read_morph_data(file)
         assert np.allclose(values, sphere.mesh.point_data["thickness"], atol=1e-5)
+        # FreeSurfer keeps the number of faces in the header
+        with open(file, "rb") as f:
+            f.seek(7)
+            assert int(np.fromfile(f, ">i4", 1)[0]) == N_FACES
+
+    def test_exported_gifti_map_keeps_its_name(self, tmp_path, sphere):
+        file = sphere.export_map("thickness", str(tmp_path / "lh.thickness.shape.gii"))
+        darray = nib.load(file).darrays[0]
+        assert darray.meta["Name"] == "thickness"
+        assert np.allclose(darray.data, sphere.mesh.point_data["thickness"], atol=1e-5)
 
     def test_export_parcellation_as_annot(self, tmp_path, parc, annot):
         file = parc.export_map("Sim", str(tmp_path / "lh.sim.annot"))

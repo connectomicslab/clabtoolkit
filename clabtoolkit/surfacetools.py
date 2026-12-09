@@ -13,6 +13,7 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 import pyvista as pv
+from scipy.sparse import csr_matrix
 
 from . import colorstools as cltcol
 
@@ -1419,14 +1420,127 @@ class Surface:
         edges, counts = self.get_edges(return_counts=True)
         return edges[counts == 2]
 
+    ###############################################################################################
+    def get_edge_graph(self, weighted: bool = True) -> csr_matrix:
+        """
+        Graph of the mesh edges as a symmetric sparse matrix.
+
+        Parameters
+        ----------
+        weighted : bool, default True
+            If True, every edge is weighted by its length (in the units of the
+            vertex coordinates, usually mm). Otherwise the graph is binary.
+
+        Returns
+        -------
+        scipy.sparse.csr_matrix of shape (n_vertices, n_vertices)
+            Entry (i, j) holds the weight of the edge between vertices i and j.
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        Notes
+        -----
+        Zero-length edges (duplicated vertices) get a tiny positive weight
+        (1e-12) so that they are not dropped from the sparse matrix, which would
+        disconnect the graph for shortest-path algorithms.
+
+        Vertices that belong to no face are kept as isolated nodes, so the
+        matrix always has one row per vertex.
+
+        See Also
+        --------
+        get_edges : The unique edges of the mesh.
+        clabtoolkit.networktools.edges_to_csr : Edge list to sparse graph.
+
+        Examples
+        --------
+        >>> from scipy.sparse.csgraph import dijkstra
+        >>> surf = Surface.simulate_surface('sphere', maps=None)
+        >>> graph = surf.get_edge_graph()
+        >>> # Geodesic distance (along the edges) from vertex 0 to every vertex
+        >>> dist = dijkstra(graph, directed=False, indices=0)
+        """
+
+        from . import networktools as cltnet
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        edges = self.get_edges()
+        values = None
+        if weighted:
+            vertices = np.asarray(self.get_vertices(), dtype=np.float64)
+            values = np.linalg.norm(
+                vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1
+            )
+            values = np.maximum(values, 1e-12)
+
+        return cltnet.edges_to_csr(edges, values, n_vertices=self.mesh.n_points)
+
     ##############################################################################################
-    def compute_normals(self) -> None:
+    def get_volume(self, signed: bool = False) -> float:
+        """
+        Volume enclosed by the surface mesh.
+
+        Parameters
+        ----------
+        signed : bool, default False
+            If True, return the signed volume, which is positive when the faces
+            are oriented with their normals pointing outwards and negative when
+            they point inwards. Otherwise return its absolute value.
+
+        Returns
+        -------
+        float
+            Enclosed volume, in the cubed units of the vertex coordinates.
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        Notes
+        -----
+        Sum of the signed volumes of the tetrahedra formed by the origin and
+        every face (divergence theorem). The result is only meaningful for a
+        closed mesh.
+
+        Examples
+        --------
+        >>> surf = Surface.simulate_surface('sphere', radius=10, maps=None)
+        >>> surf.get_volume()  # close to 4/3 * pi * 10**3
+        >>> surf.get_volume(signed=True) > 0  # Faces oriented outwards
+        True
+        """
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        vertices = np.asarray(self.get_vertices(), dtype=np.float64)
+        faces = self.get_faces()
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+
+        return volume if signed else abs(volume)
+
+    ##############################################################################################
+    def compute_normals(self, outward: bool = False) -> None:
         """
         Compute and store vertex normals for the surface mesh.
 
         Calculates unit normal vectors for each vertex and stores them in the
         mesh point data under the key "Normals". Normals are automatically
         normalized to unit length.
+
+        Parameters
+        ----------
+        outward : bool, default False
+            If True, the normals are flipped when the signed volume of the mesh
+            is negative (faces oriented inwards), so that they point out of a
+            closed surface whatever the face orientation of the file.
 
         Raises
         ------
@@ -1439,7 +1553,8 @@ class Surface:
         -----
         Uses PyVista's built-in normal computation which averages face normals
         at each vertex. The resulting normals are forced to be unit vectors.
-        Overwrites any existing normals in the mesh.
+        Vertices that belong to no face get a zero normal. Overwrites any
+        existing normals in the mesh.
 
         Examples
         --------
@@ -1460,14 +1575,18 @@ class Surface:
 
         # Force the normals to be unit vectors
         if "Normals" in self.mesh.point_data:
-            normals = self.mesh.point_data["Normals"]
-            norms = np.linalg.norm(normals, axis=1)
-            if np.any(norms > 0):
-                self.mesh.point_data["Normals"] = normals / norms[:, np.newaxis]
-            else:
+            normals = np.asarray(self.mesh.point_data["Normals"], dtype=np.float64)
+            norms = np.linalg.norm(normals, axis=1, keepdims=True)
+            if not np.any(norms > 0):
                 raise RuntimeError(
                     "Computed normals have zero length. Cannot normalize."
                 )
+            normals = np.divide(
+                normals, norms, out=np.zeros_like(normals), where=norms > 0
+            )
+            if outward and self.get_volume(signed=True) < 0:
+                normals = -normals
+            self.mesh.point_data["Normals"] = normals
 
     ##############################################################################################
     def get_normals(self) -> np.ndarray | None:
@@ -1919,6 +2038,10 @@ class Surface:
                 self._load_gifti_map(scalar_map, maps_names)
                 return
 
+            if scalar_map.lower().endswith((".mgh", ".mgz")):
+                self._load_mgh_map(scalar_map, maps_names)
+                return
+
             # Read the map file into a DataFrame. Only a file that cannot be read
             # as a table is treated as a FreeSurfer morphometry file.
             try:
@@ -2012,6 +2135,46 @@ class Surface:
 
         for map_name, array in zip(maps_names, arrays, strict=True):
             self.mesh.point_data[map_name] = array
+
+    ##############################################################################################
+    def _load_mgh_map(self, map_file: str, maps_names: list[str] = None) -> None:
+        """Load a FreeSurfer MGH/MGZ surface map (one value per vertex, stored as a
+        volume of shape (n_vertices, 1, 1), or (n_vertices, 1, 1, n_frames)) as
+        vertex-wise maps."""
+
+        data = np.asarray(nib.load(map_file).get_fdata(), dtype=np.float64)
+
+        if data.ndim < 3 or data.shape[0] != self.mesh.n_points or (
+            np.prod(data.shape[1:3]) != 1
+        ):
+            raise ValueError(
+                f"Map file {map_file} does not match the number of vertices"
+            )
+
+        frames = data.reshape(self.mesh.n_points, -1)
+
+        if maps_names is None:
+            # lh.thickness.mgz -> thickness, sub-01_hemi-L_thickness.mgh -> thickness
+            stem = os.path.basename(map_file)
+            for suffix in (".mgh", ".mgz"):
+                if stem.lower().endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            if stem.split(".")[0] in ("lh", "rh") and "." in stem:
+                stem = stem.split(".", 1)[1]
+            stem = stem.split("_")[-1] or stem
+            maps_names = (
+                [stem]
+                if frames.shape[1] == 1
+                else [f"{stem}_{i}" for i in range(frames.shape[1])]
+            )
+        elif len(maps_names) != frames.shape[1]:
+            raise ValueError(
+                "Length of maps_names must match the number of frames in the MGH file"
+            )
+
+        for i, map_name in enumerate(maps_names):
+            self.mesh.point_data[map_name] = frames[:, i]
 
     ##############################################################################################
     def _load_morph_file(self, map_file: str, maps_names: list[str] = None) -> None:
@@ -2194,12 +2357,20 @@ class Surface:
         elif map_format == "gii":
             gifti_image = nib.gifti.GiftiImage()
             gifti_image.add_gifti_data_array(
-                nib.gifti.GiftiDataArray(values, intent="NIFTI_INTENT_SHAPE")
+                nib.gifti.GiftiDataArray(
+                    values,
+                    intent="NIFTI_INTENT_SHAPE",
+                    datatype="NIFTI_TYPE_FLOAT32",
+                    meta={"Name": overlay_name},
+                )
             )
             nib.save(gifti_image, filename)
 
         else:
-            nib.freesurfer.write_morph_data(filename, values)
+            # FreeSurfer stores the number of faces of the surface in the header
+            nib.freesurfer.write_morph_data(
+                filename, values, fnum=self.mesh.n_cells
+            )
 
         return filename
 
