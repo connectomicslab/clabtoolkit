@@ -412,15 +412,15 @@ class TestGeometry:
         normals = surf.get_normals()
         assert np.allclose(normals[:3], [0, 0, 1]) and np.allclose(normals[3], 0)
 
-    def test_volume(self):
+    def test_enclosed_volume(self):
         surf = Surface.simulate_surface("sphere", radius=10, maps=None)
-        volume = surf.get_volume(signed=True)
+        volume = surf.get_enclosed_volume(signed=True)
         assert volume > 0
         assert volume == pytest.approx(surf.mesh.volume)
         assert volume == pytest.approx(4 / 3 * np.pi * 10**3, rel=0.02)
         flipped = Surface(vertices=surf.get_vertices(), faces=surf.get_faces()[:, ::-1])
-        assert flipped.get_volume(signed=True) == pytest.approx(-volume)
-        assert flipped.get_volume() == pytest.approx(volume)
+        assert flipped.get_enclosed_volume(signed=True) == pytest.approx(-volume)
+        assert flipped.get_enclosed_volume() == pytest.approx(volume)
 
     def test_edge_graph(self, bare):
         graph = bare.get_edge_graph()
@@ -563,6 +563,30 @@ class TestOverlays:
         assert info["has_colortable"] is True and info["num_regions"] == 10
         assert info["region_names"] == list(annot.regnames)
         assert info["data_shape"] == (N_VERTS,)
+
+    def test_get_map_returns_values(self, sphere):
+        values = sphere.get_map("thickness")
+        assert isinstance(values, np.ndarray) and values.shape == (N_VERTS,)
+        np.testing.assert_array_equal(values, sphere.mesh.point_data["thickness"])
+
+    def test_get_map_multicomponent(self, bare):
+        bare.compute_normals()
+        assert bare.get_map("Normals").shape == (N_VERTS, 3)
+
+    def test_get_map_copy_does_not_change_surface(self, sphere):
+        before = sphere.mesh.point_data["thickness"][0]
+        values = sphere.get_map("thickness")
+        values[0] = before + 100
+        assert sphere.mesh.point_data["thickness"][0] == before
+
+    def test_get_map_without_copy_shares_memory(self, sphere):
+        values = sphere.get_map("thickness", copy=False)
+        values[0] = 123.0
+        assert sphere.mesh.point_data["thickness"][0] == 123.0
+
+    def test_get_map_unknown(self, sphere):
+        with pytest.raises(ValueError, match="'nope' not found.*thickness"):
+            sphere.get_map("nope")
 
     def test_overlay_info_unknown_overlay_is_empty(self, sphere):
         info = sphere.get_overlay_info("nope")

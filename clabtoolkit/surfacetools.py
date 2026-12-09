@@ -1364,6 +1364,63 @@ class Surface:
             return unique_edges
 
     ###############################################################################################
+    def get_map(self, map_name: str, copy: bool = True) -> np.ndarray:
+        """
+        Get the vertex-wise values of a map stored in the surface mesh.
+
+        Parameters
+        ----------
+        map_name : str
+            Name of the map (point data array) to get, e.g. 'thickness' or a
+            parcellation name. Use ``list_overlays()`` to see the names.
+
+        copy : bool, optional
+            If True (default), return an independent copy, so changing it does
+            not change the surface. If False, return the array the mesh stores:
+            changing it changes the map on the surface.
+
+        Returns
+        -------
+        np.ndarray
+            Map values with shape (n_vertices,) for scalar maps or
+            (n_vertices, n_components) for multi-component maps (e.g. colors
+            or normals).
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        ValueError
+            If the map does not exist in the mesh.
+
+        Examples
+        --------
+        >>> surface = Surface('lh.pial')
+        >>> surface.load_scalar_maps('lh.thickness', 'thickness')
+        >>> thickness = surface.get_map('thickness')
+        >>> print(f"Mean thickness: {thickness.mean():.2f} mm")
+
+        See Also
+        --------
+        list_overlays : Names and types of the maps stored in the surface.
+        get_overlay_info : Shape, data type and colortable of a map.
+        """
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        if map_name not in self.mesh.point_data:
+            available = ", ".join(self.mesh.point_data.keys()) or "none"
+            raise ValueError(
+                f"Map '{map_name}' not found in the mesh. Available maps: {available}"
+            )
+
+        # PyVista returns a view of the VTK array: copy it unless asked not to
+        map_data = self.mesh.point_data[map_name]
+        return np.array(map_data, copy=True) if copy else map_data
+
+    ###############################################################################################
     def get_boundary_edges(self) -> np.ndarray:
         """
         Extract only the boundary edges from a triangular mesh.
@@ -1481,7 +1538,7 @@ class Surface:
         return cltnet.edges_to_csr(edges, values, n_vertices=self.mesh.n_points)
 
     ##############################################################################################
-    def get_volume(self, signed: bool = False) -> float:
+    def get_enclosed_volume(self, signed: bool = False) -> float:
         """
         Volume enclosed by the surface mesh.
 
@@ -1511,8 +1568,8 @@ class Surface:
         Examples
         --------
         >>> surf = Surface.simulate_surface('sphere', radius=10, maps=None)
-        >>> surf.get_volume()  # close to 4/3 * pi * 10**3
-        >>> surf.get_volume(signed=True) > 0  # Faces oriented outwards
+        >>> surf.get_enclosed_volume()  # close to 4/3 * pi * 10**3
+        >>> surf.get_enclosed_volume(signed=True) > 0  # Faces oriented outwards
         True
         """
 
@@ -1584,7 +1641,7 @@ class Surface:
             normals = np.divide(
                 normals, norms, out=np.zeros_like(normals), where=norms > 0
             )
-            if outward and self.get_volume(signed=True) < 0:
+            if outward and self.get_enclosed_volume(signed=True) < 0:
                 normals = -normals
             self.mesh.point_data["Normals"] = normals
 
@@ -2144,8 +2201,10 @@ class Surface:
 
         data = np.asarray(nib.load(map_file).get_fdata(), dtype=np.float64)
 
-        if data.ndim < 3 or data.shape[0] != self.mesh.n_points or (
-            np.prod(data.shape[1:3]) != 1
+        if (
+            data.ndim < 3
+            or data.shape[0] != self.mesh.n_points
+            or (np.prod(data.shape[1:3]) != 1)
         ):
             raise ValueError(
                 f"Map file {map_file} does not match the number of vertices"
@@ -2368,9 +2427,7 @@ class Surface:
 
         else:
             # FreeSurfer stores the number of faces of the surface in the header
-            nib.freesurfer.write_morph_data(
-                filename, values, fnum=self.mesh.n_cells
-            )
+            nib.freesurfer.write_morph_data(filename, values, fnum=self.mesh.n_cells)
 
         return filename
 
