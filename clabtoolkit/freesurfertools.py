@@ -74,9 +74,17 @@ class AnnotParcellation:
         ref_surf: str | Path = None,
         cont_tech: str = "local",
         cont_image: str | Path = None,
+        codes: np.ndarray = None,
+        regtable: np.ndarray = None,
+        regnames: list[str] = None,
+        hemi: str = None,
     ):
         """
         Initialize the AnnotParcellation object
+
+        The parcellation is loaded from a file (``parc_file``), built from vertex-wise
+        values and their colortable (``codes`` and ``regtable``), or left empty when
+        neither is given.
 
         Parameters
         ----------
@@ -95,8 +103,53 @@ class AnnotParcellation:
         cont_image : str or Path, optional
             Container image to use. If None, uses the default for the specified container technology.
 
+        codes : np.ndarray, optional
+            Vertex-wise region codes, one integer value per vertex. Requires ``regtable``
+            and cannot be combined with ``parc_file``.
 
+        regtable : np.ndarray, optional
+            Colortable of the regions, an (n_regions, 5) array whose columns are R, G, B,
+            alpha and the region code found in ``codes``. Colors may be given between 0
+            and 255 or between 0 and 1 (as stored in ``Surface.colortables``); the latter
+            are rescaled to 0-255.
+
+        regnames : list of str, optional
+            Region names, one per row of ``regtable``. If None, the names are generated
+            as 'auto-roi-001', 'auto-roi-002', ...
+
+        hemi : str, optional
+            Hemisphere ('lh' or 'rh') of a parcellation built from ``codes``. Ignored when
+            loading a file, whose hemisphere is detected from its name.
+
+        Raises
+        ------
+        ValueError
+            If ``parc_file`` and ``codes`` are both given, or if ``codes``,
+            ``regtable`` and ``regnames`` are not consistent.
+
+        Examples
+        --------
+        >>> annot = AnnotParcellation('lh.aparc.annot')
+        >>>
+        >>> # From vertex-wise values and a colortable
+        >>> regtable = np.array([[255, 0, 0, 0, 255], [0, 0, 255, 0, 16711680]])
+        >>> annot = AnnotParcellation(
+        ...     codes=np.array([255, 255, 16711680]),
+        ...     regtable=regtable,
+        ...     regnames=['red', 'blue'],
+        ...     annot_id='two_regions',
+        ...     hemi='lh',
+        ... )
         """
+
+        if parc_file is not None and codes is not None:
+            raise ValueError(
+                "parc_file and codes cannot be given together: the parcellation is "
+                "either loaded from a file or built from vertex-wise values"
+            )
+
+        if codes is None and (regtable is not None or regnames is not None):
+            raise ValueError("regtable and regnames require the vertex-wise codes")
 
         # If parc_file is provided, load it
         if parc_file is not None:
@@ -118,6 +171,99 @@ class AnnotParcellation:
             self.codes = None
             self.regtable = None
             self.regnames = None
+
+            if codes is not None:
+                self._load_from_vertexwise(codes, regtable, regnames, annot_id, hemi)
+
+    ####################################################################################################
+    def _load_from_vertexwise(
+        self,
+        codes: np.ndarray,
+        regtable: np.ndarray,
+        regnames: list[str] = None,
+        annot_id: str = None,
+        hemi: str = None,
+    ):
+        """
+        Validate vertex-wise codes and their colortable, and store them in the object.
+
+        Works on copies, so the arrays and the list given are never modified. The
+        colors are stored between 0 and 255 and the colortable as integers, as for an
+        annotation loaded from a file. Regions of the colortable that do not appear in
+        ``codes`` are removed.
+
+        Parameters
+        ----------
+        codes : np.ndarray
+            Vertex-wise region codes.
+
+        regtable : np.ndarray
+            (n_regions, 5) colortable: R, G, B, alpha and region code.
+
+        regnames : list of str, optional
+            Region names. If None, they are generated.
+
+        annot_id : str, optional
+            Annotation ID.
+
+        hemi : str, optional
+            Hemisphere.
+
+        Raises
+        ------
+        ValueError
+            If the inputs are not consistent, or if no value of ``codes`` belongs to
+            the colortable.
+        """
+
+        if regtable is None:
+            raise ValueError("A colortable (regtable) is required to build the parcellation")
+
+        codes = np.asarray(codes)
+        if codes.ndim != 1 or codes.size == 0:
+            raise ValueError(
+                f"codes must be a non-empty 1D array of vertex-wise values, got shape {codes.shape}"
+            )
+        if not np.issubdtype(codes.dtype, np.number) or not np.all(
+            codes == np.round(codes)
+        ):
+            raise ValueError("codes must contain integer values")
+        codes = codes.astype(np.int32)
+
+        regtable = np.array(regtable, dtype=np.float64)  # copy
+        if regtable.ndim != 2 or regtable.shape[1] != 5:
+            raise ValueError(
+                "regtable must be an (n_regions, 5) array with the columns "
+                f"R, G, B, alpha and region code, got shape {regtable.shape}"
+            )
+
+        if regnames is None:
+            regnames = cltmisc.create_names_from_indices(
+                np.arange(1, regtable.shape[0] + 1),
+                padding=max(len(str(regtable.shape[0])), 3),
+            )
+        else:
+            if isinstance(regnames, str):
+                regnames = [regnames]
+            regnames = [str(name) for name in regnames]
+            if len(regnames) != regtable.shape[0]:
+                raise ValueError(
+                    f"{len(regnames)} region names were given for a colortable "
+                    f"with {regtable.shape[0]} regions"
+                )
+
+        if not np.any(np.isin(codes, regtable[:, 4])):
+            raise ValueError("None of the vertex-wise values belongs to the colortable")
+
+        # Colors between 0 and 1 (Surface colortables) are rescaled here, rounding
+        # instead of truncating
+        if np.max(regtable[:, 0:3]) <= 1.0:
+            regtable[:, 0:3] = np.rint(regtable[:, 0:3] * 255)
+
+        self.create_from_data(codes, regtable, regnames, annot_id=annot_id, hemi=hemi)
+
+        # Integer colortable, as for an annotation read from a file
+        self.regtable = np.rint(self.regtable).astype(np.int32)
 
     ####################################################################################################
     def load_from_file(

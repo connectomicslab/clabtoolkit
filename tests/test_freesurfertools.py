@@ -406,6 +406,102 @@ class TestCreateFromData:
 
 
 ####################################################################################################
+class TestConstructionFromData:
+    REGTABLE = np.array(
+        [
+            [255, 0, 0, 0, RED],
+            [0, 255, 0, 0, GREEN],
+            [0, 0, 255, 0, BLUE],
+        ],
+        dtype=np.int32,
+    )
+
+    def test_basic(self):
+        annot = AnnotParcellation(
+            codes=[RED, RED, GREEN, BLUE],
+            regtable=self.REGTABLE,
+            regnames=["regA", "regB", "regC"],
+            annot_id="built",
+            hemi="rh",
+        )
+        assert annot.is_loaded()
+        assert annot.id == "built"
+        assert annot.hemi == "rh"
+        assert annot.filename is None and annot.path is None and annot.name is None
+        np.testing.assert_array_equal(annot.codes, [RED, RED, GREEN, BLUE])
+        np.testing.assert_array_equal(annot.regtable, self.REGTABLE)
+        assert annot.regnames == ["regA", "regB", "regC"]
+
+    def test_types(self):
+        annot = AnnotParcellation(
+            codes=np.array([RED, GREEN], dtype=np.float32), regtable=self.REGTABLE
+        )
+        assert annot.codes.dtype == np.int32
+        assert annot.regtable.dtype == np.int32
+
+    def test_names_are_generated(self):
+        annot = AnnotParcellation(codes=[RED, GREEN, BLUE], regtable=self.REGTABLE)
+        assert annot.regnames == ["auto-roi-001", "auto-roi-002", "auto-roi-003"]
+
+    def test_rows_without_vertices_are_dropped(self):
+        annot = AnnotParcellation(
+            codes=[RED, BLUE], regtable=self.REGTABLE, regnames=["a", "b", "c"]
+        )
+        assert annot.regnames == ["a", "c"]
+        assert annot.regtable[:, 4].tolist() == [RED, BLUE]
+
+    def test_colors_between_0_and_1_are_rounded(self):
+        # 0.3 * 255 = 76.5: rounded, not truncated
+        regtable = np.array([[1.0, 0.3, 0.0, 1.0, RED], [0.0, 1.0, 0.0, 1.0, GREEN]])
+        annot = AnnotParcellation(codes=[RED, GREEN], regtable=regtable)
+        np.testing.assert_array_equal(
+            annot.regtable[:, :3], [[255, 76, 0], [0, 255, 0]]
+        )
+
+    def test_the_inputs_are_not_modified(self):
+        regtable = np.array([[1.0, 0.0, 0.0, 1.0, RED]])
+        codes = np.array([RED, RED])
+        names = ["a"]
+        annot = AnnotParcellation(codes=codes, regtable=regtable, regnames=names)
+        annot.codes[:] = 0
+        np.testing.assert_array_equal(regtable, [[1.0, 0.0, 0.0, 1.0, RED]])
+        np.testing.assert_array_equal(codes, [RED, RED])
+        assert names == ["a"]
+
+    def test_the_annotation_can_be_saved(self, tmp_path):
+        file = tmp_path / "lh.built.annot"
+        annot = AnnotParcellation(
+            codes=[RED, GREEN, GREEN, BLUE],
+            regtable=self.REGTABLE,
+            regnames=["regA", "regB", "regC"],
+        )
+        annot.save_annotation(str(file))
+        loaded = AnnotParcellation(file)
+        np.testing.assert_array_equal(loaded.codes, [RED, GREEN, GREEN, BLUE])
+        assert loaded.regnames == ["regA", "regB", "regC"]
+
+    def test_errors(self, annot_file):
+        with pytest.raises(ValueError, match="cannot be given together"):
+            AnnotParcellation(annot_file, codes=[RED], regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match="require the vertex-wise codes"):
+            AnnotParcellation(regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match="colortable .regtable. is required"):
+            AnnotParcellation(codes=[RED])
+        with pytest.raises(ValueError, match="1D array"):
+            AnnotParcellation(codes=[[RED]], regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match="integer values"):
+            AnnotParcellation(codes=[0.5], regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match=r"\(n_regions, 5\)"):
+            AnnotParcellation(codes=[RED], regtable=self.REGTABLE[:, :4])
+        with pytest.raises(ValueError, match="2 region names"):
+            AnnotParcellation(
+                codes=[RED], regtable=self.REGTABLE, regnames=["a", "b"]
+            )
+        with pytest.raises(ValueError, match="None of the vertex-wise values"):
+            AnnotParcellation(codes=[7, 8], regtable=self.REGTABLE)
+
+
+####################################################################################################
 class TestGetInfo:
     def test_info_of_a_simulated_annotation(self, annot):
         info = annot.get_info(verbose=False)
