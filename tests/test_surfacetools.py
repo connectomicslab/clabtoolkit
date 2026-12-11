@@ -553,6 +553,29 @@ class TestOverlays:
         with pytest.raises(ValueError, match="not found"):
             sphere.remove_overlay("nope")
 
+    def test_copy_maps(self, parc, bare):
+        assert bare.copy_maps(parc, ["thickness", "Sim"]) == ["thickness", "Sim"]
+        assert np.array_equal(bare.mesh.point_data["Sim"], parc.mesh.point_data["Sim"])
+        assert bare.colortables["Sim"]["names"] == parc.colortables["Sim"]["names"]
+        # Copies, not views of the source
+        bare.mesh.point_data["thickness"][:] = 0
+        assert parc.mesh.point_data["thickness"].any()
+
+    def test_copy_maps_overwrite(self, parc, bare):
+        bare.mesh.point_data["thickness"] = np.zeros(N_VERTS)
+        assert bare.copy_maps(parc, "thickness") == []
+        assert not bare.mesh.point_data["thickness"].any()
+        assert bare.copy_maps(parc, "thickness", overwrite=True) == ["thickness"]
+        assert np.array_equal(
+            bare.mesh.point_data["thickness"], parc.mesh.point_data["thickness"]
+        )
+
+    def test_copy_maps_errors(self, parc, two_surfs):
+        with pytest.raises(ValueError, match="vertices"):
+            two_surfs[1].copy_maps(parc, "thickness")
+        with pytest.raises(ValueError, match="not found"):
+            two_surfs[0].copy_maps(parc, "nope")
+
     def test_overlay_info_scalar(self, sphere):
         info = sphere.get_overlay_info("thickness")
         assert info["name"] == "thickness" and info["data_shape"] == (N_VERTS,)
@@ -669,6 +692,72 @@ class TestAnnotation:
             parc.export_annotation("", parc_name="Sim")
         with pytest.raises(FileNotFoundError):
             parc.export_annotation(str(tmp_path / "no" / "x.annot"), parc_name="Sim")
+
+
+####################################################################################################
+class TestMapToAnnotation:
+    def test_the_annotation_matches_the_map(self, parc, annot):
+        converted = parc.map_to_annotation("Sim")
+        assert isinstance(converted, cltfree.AnnotParcellation)
+        np.testing.assert_array_equal(converted.codes, annot.codes)
+        np.testing.assert_array_equal(converted.regtable, annot.regtable)
+        assert converted.regnames == list(annot.regnames)
+
+    def test_colors_are_rescaled_and_stored_as_integers(self, parc):
+        converted = parc.map_to_annotation("Sim")
+        assert converted.regtable.dtype == np.int32
+        assert converted.codes.dtype == np.int32
+        assert converted.regtable[:, :3].max() > 1  # 0-255, not 0-1 as on the surface
+
+    def test_id_and_hemisphere(self, parc):
+        parc.hemi = "rh"
+        assert parc.map_to_annotation("Sim").id == "Sim"
+        converted = parc.map_to_annotation("Sim", annot_id="custom")
+        assert converted.id == "custom"
+        assert converted.hemi == "rh"
+
+    def test_the_surface_is_not_modified(self, parc):
+        before = copy.deepcopy(parc.colortables["Sim"])
+        values = parc.mesh.point_data["Sim"].copy()
+        converted = parc.map_to_annotation("Sim")
+        converted.codes[:] = 0
+        converted.regtable[:] = 0
+        np.testing.assert_array_equal(
+            parc.colortables["Sim"]["color_table"], before["color_table"]
+        )
+        assert parc.colortables["Sim"]["names"] == before["names"]
+        np.testing.assert_array_equal(parc.mesh.point_data["Sim"], values)
+
+    def test_unused_regions_are_left_out(self, parc, annot):
+        # Relabel the first region with the second one
+        values = parc.mesh.point_data["Sim"]
+        values[values == annot.regtable[0, 4]] = annot.regtable[1, 4]
+        parc.mesh.point_data["Sim"] = values
+        converted = parc.map_to_annotation("Sim")
+        assert converted.regnames == list(annot.regnames[1:])
+
+    def test_roundtrip_through_the_surface(self, parc, annot):
+        other = Surface.simulate_surface(seed=42, shape="sphere", maps=None)
+        other.load_annotation(parc.map_to_annotation("Sim"), parc_name="Back")
+        np.testing.assert_array_equal(other.mesh.point_data["Back"], annot.codes)
+        assert other.colortables["Back"]["names"] == list(annot.regnames)
+
+    def test_the_annotation_can_be_saved(self, tmp_path, parc, annot):
+        file = tmp_path / "lh.converted.annot"
+        parc.map_to_annotation("Sim").save_annotation(str(file))
+        loaded = cltfree.AnnotParcellation(str(file))
+        np.testing.assert_array_equal(loaded.codes, annot.codes)
+        assert list(loaded.regnames) == list(annot.regnames)
+
+    def test_errors(self, parc):
+        with pytest.raises(ValueError, match="not found"):
+            parc.map_to_annotation("nope")
+        with pytest.raises(ValueError, match="has no colortable"):
+            parc.map_to_annotation("thickness")
+        with pytest.raises(ValueError, match="non-empty string"):
+            parc.map_to_annotation("")
+        with pytest.raises(RuntimeError, match="No surface data"):
+            Surface().map_to_annotation("Sim")
 
 
 ####################################################################################################
