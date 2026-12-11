@@ -687,6 +687,13 @@ class TestFillParcellation:
         assert names == ["left", "right"]
         assert table.shape == (2, 5)
 
+    def test_without_a_label_file_every_vertex_is_filled(self, setup):
+        annot, surf, _, _ = setup
+        _, labels, _, _ = annot.fill_parcellation(None, surf)
+        assert labels[5] == RED
+        assert labels[10] == GREEN
+        assert (labels != 0).all()
+
     def test_missing_files(self, setup):
         annot, surf, cortex, tmp_path = setup
         with pytest.raises(ValueError, match="Surface file not found"):
@@ -717,19 +724,19 @@ class TestCorrectVertexwiseParcellation:
     def test_lone_vertices_are_always_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=2)
-        assert corrected[32] == 0
+        assert corrected[32] == RED  # removed, then refilled by its red neighbours
         assert corrected[21] == GREEN and corrected[22] == GREEN
 
     def test_small_clusters_are_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=5)
-        assert (corrected[[21, 22, 32]] == 0).all()
+        assert (corrected[[21, 22, 32]] == RED).all()
         assert (corrected[:12] == GREEN).all()
 
     def test_without_a_size_every_non_largest_cluster_is_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf)
-        assert (corrected[[21, 22, 32]] == 0).all()
+        assert (corrected[[21, 22, 32]] == RED).all()
         assert (corrected[:12] == GREEN).all()
 
     def test_the_remaining_vertices_do_not_change(self, setup):
@@ -743,7 +750,13 @@ class TestCorrectVertexwiseParcellation:
     def test_regions_below_the_size_are_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=13)
-        assert (corrected[:12] == 0).all()  # the green region has only 12 vertices
+        # the green region has only 12 vertices: it is removed and refilled with red
+        assert (corrected == RED).all()
+
+    def test_without_a_cortex_label_every_vertex_is_refilled(self, setup):
+        annot, surf, _ = setup
+        corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=5)
+        assert (corrected != 0).all()
 
     def test_the_cortex_label_refills_the_removed_vertices(self, setup):
         annot, surf, cortex = setup
@@ -752,6 +765,36 @@ class TestCorrectVertexwiseParcellation:
         )
         assert (corrected != 0).all()
         assert (corrected[[21, 22, 32]] == RED).all()
+
+    def test_the_cortex_label_limits_the_refilling(self, setup, tmp_path):
+        annot, surf, _ = setup
+        cortex = write_cortex_label(
+            tmp_path / "small.label",
+            [v for v in range(self.N * self.N) if v != 32],
+        )
+        corrected = annot.correct_vertexwise_parcellation(
+            surf, cortex_file=cortex, min_cluster_size=5
+        )
+        assert corrected[32] == 0  # outside the cortex label: removed, not refilled
+        assert (corrected[[21, 22]] == RED).all()
+
+    def test_without_filling_the_removed_vertices_stay_unlabeled(self, setup):
+        annot, surf, cortex = setup
+        before = annot.codes.copy()
+        corrected = annot.correct_vertexwise_parcellation(
+            surf, cortex_file=cortex, min_cluster_size=5, fill=False
+        )
+        removed = np.zeros(before.size, dtype=bool)
+        removed[[21, 22, 32]] = True
+        assert (corrected[removed] == 0).all()
+        np.testing.assert_array_equal(corrected[~removed], before[~removed])
+
+    def test_without_filling_regions_below_the_size_are_zeroed(self, setup):
+        annot, surf, _ = setup
+        corrected = annot.correct_vertexwise_parcellation(
+            surf, min_cluster_size=13, fill=False
+        )
+        assert (corrected[:12] == 0).all()  # the green region has only 12 vertices
 
     def test_the_annotation_is_updated(self, setup):
         annot, surf, _ = setup
@@ -762,14 +805,14 @@ class TestCorrectVertexwiseParcellation:
         annot, surf, _ = setup
         surface = cltsurf.Surface(surf)
         corrected = annot.correct_vertexwise_parcellation(surface, min_cluster_size=5)
-        assert corrected[32] == 0
+        assert corrected[32] == RED
 
     def test_path_objects_are_accepted(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(
             Path(surf), min_cluster_size=5
         )
-        assert corrected[32] == 0
+        assert corrected[32] == RED
 
 
 ####################################################################################################

@@ -1085,6 +1085,7 @@ class AnnotParcellation:
         surf: str | Path,
         cortex_file: str | Path = None,
         min_cluster_size: int = None,
+        fill: bool = True,
     ):
         """
         Correct a vertex-wise parcellation by relabelling small disconnected clusters.
@@ -1094,7 +1095,9 @@ class AnnotParcellation:
         - If multiple components exist, zero any non-largest component below the size threshold.
             - If only one component exists, zero the whole region if it's below the size threshold.
             - Isolated single vertices with no neighbours in the same region are always zeroed out regardless of the threshold.
-            - After corrections, the parcellation is filled using the cortex label to ensure all vertices are assigned to a region.
+            - After corrections, if ``fill`` is True, the unlabelled vertices are filled with the labels of their
+              neighbours. If a cortex label is given, only the vertices inside it are filled; otherwise every vertex
+              of the surface is filled.
 
         Parameters
         ----------
@@ -1103,11 +1106,16 @@ class AnnotParcellation:
             used to extract the edges for the connectivity analysis.
 
         cortex_file : str or Path, optional
-            Path to the cortex label file used to fill the parcellation after corrections. If None, filling is skipped.
+            Path to the cortex label file that limits which vertices are filled after the corrections. If None,
+            every unlabelled vertex of the surface is filled.
 
         min_cluster_size : int, optional
             Minimum size (in vertices) for a cluster to be retained. Clusters smaller than this will be zeroed out. If None,
             all non-largest components will be zeroed regardless of size of the largest component. Default is None.
+
+        fill : bool, optional
+            If True, the vertices relabelled to 0 are filled with the labels of their neighbours after the
+            corrections. If False, they are left at 0 and ``cortex_file`` is ignored. Default is True.
 
         Returns
         -------
@@ -1200,7 +1208,9 @@ class AnnotParcellation:
                     annot_obj.codes[verts_to_zero] = 0
 
         # ── 3. Fill parcellation after corrections ────────────────────────────────
-        if cortex_file is not None:
+        # The cortex label only limits which vertices can be filled: without it,
+        # every unlabelled vertex of the surface is filled.
+        if fill:
             if surf_file is None:
                 # fill_parcellation reads the surface from a file
                 tmp_dir = tempfile.mkdtemp(prefix="surf_")
@@ -1208,7 +1218,8 @@ class AnnotParcellation:
                 surface.save_surface(surf_file, overwrite=True)
             try:
                 annot_obj.fill_parcellation(
-                    label_file=str(cortex_file), surf_file=surf_file
+                    label_file=None if cortex_file is None else str(cortex_file),
+                    surf_file=surf_file,
                 )
             finally:
                 if tmp_dir is not None:
@@ -1219,7 +1230,7 @@ class AnnotParcellation:
 
     ####################################################################################################
     def fill_parcellation(
-        self, label_file: str, surf_file: str, corr_annot: str = None
+        self, label_file: str | None, surf_file: str, corr_annot: str = None
     ):
         """
         Correct the parcellation by refilling vertices from the cortex label file
@@ -1233,10 +1244,11 @@ class AnnotParcellation:
 
         Parameters
         ----------
-        label_file : str
+        label_file : str or None
             Path to the cortex label file containing vertex indices that define
             the cortical surface. This file typically has a .label extension and
-            is used to mask vertices to only those within the cortex.
+            is used to mask vertices to only those within the cortex. If None,
+            every vertex of the surface can be filled.
 
         surf_file : str
             Path to the surface geometry file containing vertex coordinates and
@@ -1336,8 +1348,11 @@ class AnnotParcellation:
                 "Surface file not found. Annotation, surface and cortex label files are mandatory to correct the parcellation."
             )
 
-        # If the cortex label file does not exist, raise an error, otherwise load the cortex label
-        if os.path.isfile(label_file):
+        # Without a cortex label every vertex of the surface can be filled. If the
+        # given cortex label file does not exist, raise an error.
+        if label_file is None:
+            cortex_label = np.arange(len(vertices))
+        elif os.path.isfile(label_file):
             cortex_label = nib.freesurfer.read_label(label_file)
         else:
             raise ValueError(
