@@ -250,3 +250,34 @@ def test_parcellation_given_as_the_image(volumes, tmp_path):
 
     with pytest.raises(TypeError, match="Parcellation object"):
         _viewer(image=Parcellation(parc, affine=aff), parcellation=parc)
+
+
+def test_slices_of_a_reoriented_image(volumes):
+    # FreeSurfer orientation (LIA): reoriented to RAS, the volume is a view with
+    # negative strides; each plane must show the voxels of the cursor's slice
+    _, parc, _ = volumes
+    affine = np.array(
+        [[-2.0, 0, 0, 20], [0, 0, 2.0, -16], [0, -2.0, 0, 24], [0, 0, 0, 1]]
+    )
+    i, j, k = np.indices(parc.shape)
+    world = np.einsum("ab,bijk->aijk", affine[:3, :3], np.stack([i, j, k]))
+    world += affine[:3, 3, None, None, None]
+    img = (3 * world[0] + 5 * world[1] + 7 * world[2] + 500).astype(np.float32)
+
+    v = _viewer(
+        image=nib.Nifti1Image(img, affine),
+        parcellation=nib.Nifti1Image(parc, affine),
+    )
+    assert any(s < 0 for s in v._img.strides)
+    for cursor in [(0.0, 0.0, 0.0), (-6.0, 4.0, 8.0)]:
+        v.set_cursor(cursor)
+        for axis, plane in v._planes_img.items():
+            centers = plane.cell_centers().points
+            expected = 3 * centers[:, 0] + 5 * centers[:, 1] + 7 * centers[:, 2] + 500
+            np.testing.assert_allclose(centers[:, axis], v.cursor[axis])
+            np.testing.assert_allclose(
+                plane.cell_data["intensity"], expected, atol=1e-3
+            )
+        rows = {a: p.cell_data["rgba"] for a, p in v._planes_lab.items()}
+        assert all(r.shape[0] == v._planes_img[a].n_cells for a, r in rows.items())
+    v.close()

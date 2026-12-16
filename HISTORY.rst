@@ -5,6 +5,7 @@ History
 Unreleased
 ----------
 
+* ``OrthoViewer`` moves its cursor about 80 times faster on reoriented images, such as FreeSurfer (LIA) images: 3 ms instead of 228 ms per move for a 256 x 256 x 256 T1 image and its parcellation. Reorienting to RAS gives a view of the volume with negative strides, and ``np.take``, used to extract each slice, copied the whole volume before taking the slice; the slices are now extracted with plain indexing. The displayed slices are unchanged
 * Added the DOI of version 0.6.4 to ``CITATION.cff``
 * The continuous integration now installs the ``dashboard`` extra (``streamlit`` and ``plotly``), so the tests of the morphometry dashboard run: they were skipped, and its 409 lines counted as untested in the coverage report
 * The environment files now install everything the optional dependencies of ``pyproject.toml`` need. The morphometry dashboard could not run from them: ``plotly`` was missing from ``environment.yaml`` and ``environment-mac.yaml``, and ``streamlit`` from ``environment-mac.yaml``. Both are also in ``requirements.txt`` now, in a section of their own (``pip install "clabtoolkit[dashboard]"`` installs them). The test (``pytest-cov``, ``pytest-xdist``) and development tools (``black``, ``mypy``, ``pre-commit``, ``tox``, ``termcolor``, and ``ruff`` on Mac) were added to both environment files as well

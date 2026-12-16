@@ -2371,15 +2371,19 @@ class OrthoViewer:
             i = int(self._ijk[axis])
             b, c = visutils.ORTHO_PLANE_AXES[axis]
             side = self._camera_side(axis)
+            # Basic indexing, not np.take: the reoriented volumes are views with negative
+            # strides (e.g. FreeSurfer LIA images), on which np.take copies the whole
+            # volume first (~80 ms for 256^3 instead of < 1 ms)
+            index = [slice(None)] * 3
+            index[axis] = i
+            index = tuple(index)
 
             if axis in self._planes_img:
                 plane = self._planes_img[axis]
                 plane.origin = (
                     *visutils.ortho_set_axis(plane.origin, axis, world[axis]),
                 )
-                plane.cell_data["intensity"] = np.take(self._img, i, axis=axis).ravel(
-                    order="F"
-                )
+                plane.cell_data["intensity"] = self._img[index].ravel(order="F")
                 plane.Modified()
 
             if axis in self._planes_lab:
@@ -2389,7 +2393,7 @@ class OrthoViewer:
                         plane.origin, axis, world[axis] + side * self._eps
                     ),
                 )
-                rows = np.take(self._row_vol, i, axis=axis).ravel(order="F")
+                rows = self._row_vol[index].ravel(order="F")
                 rgba = self._rgba_table[rows].copy()
                 rgba[:, 3] = (rgba[:, 3] * self.parc_opacity).astype(np.uint8)
                 plane.cell_data["rgba"] = rgba
