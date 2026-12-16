@@ -27,6 +27,7 @@ module, or use its *Examples* link to see it at work in a notebook.
    modules/surfacetools
    modules/tracttools
    modules/visualizationtools
+   modules/volumetools
 
 Data and formats
 ----------------
@@ -69,6 +70,17 @@ Files, datasets and images: from raw DICOM to BIDS derivatives.
 
       +++
       :doc:`API <modules/imagetools>` · `Examples <https://github.com/connectomicslab/clabtoolkit/blob/main/usage_examples/examples-imagetools-methods.ipynb>`__
+
+   .. grid-item-card:: volumetools
+      :img-top: _static/icons/imagetools.svg
+      :link: modules/volumetools
+      :link-type: doc
+      :class-card: clab-card sd-shadow-sm
+
+      Volumes and their slices, with surface outlines and masks.
+
+      +++
+      :doc:`API <modules/volumetools>`
 
    .. grid-item-card:: pipelinetools
       :img-top: _static/icons/pipelinetools.svg

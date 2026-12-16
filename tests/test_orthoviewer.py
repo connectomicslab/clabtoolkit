@@ -281,3 +281,106 @@ def test_slices_of_a_reoriented_image(volumes):
         rows = {a: p.cell_data["rgba"] for a, p in v._planes_lab.items()}
         assert all(r.shape[0] == v._planes_img[a].n_cells for a, r in rows.items())
     v.close()
+
+
+# --------------------------------------------------------------------------- outlines
+def _red_pixels(img):
+    return int(((img[..., 0] > 200) & (img[..., 1] < 60) & (img[..., 2] < 60)).sum())
+
+
+def test_surfaces_are_drawn_as_outlines(volumes):
+    img, _, affine = volumes
+    viewer = _viewer(
+        image=img,
+        image_affine=affine,
+        surfaces={"ball": pv.Sphere(radius=12, theta_resolution=60, phi_resolution=60)},
+    )
+    assert viewer.outlines == ["ball"]
+    viewer.set_cursor((0.0, 0.0, 4.0))
+
+    # each 2D view has the circle of the sphere at the cursor, lifted toward its camera
+    axial = viewer._outline_polys[("ball", 2)]
+    r = np.linalg.norm(axial.points[:, :2], axis=1)
+    np.testing.assert_allclose(r, np.sqrt(12**2 - 4**2), rtol=0.02)
+    assert np.all(axial.points[:, 2] > 4.0)
+    assert viewer._outline_polys_3d[("ball", 2)].n_points == axial.n_points
+
+    # the outline and its legend are drawn in red (first default color)
+    assert _red_pixels(viewer.plotter.screenshot()) > 50
+
+    viewer.toggle_outlines()
+    assert _red_pixels(viewer.plotter.screenshot()) == 0
+    viewer.toggle_outlines()
+    assert _red_pixels(viewer.plotter.screenshot()) > 50
+    viewer.close()
+
+
+def test_outlines_follow_the_cursor(volumes):
+    img, _, affine = volumes
+    viewer = _viewer(
+        image=img,
+        image_affine=affine,
+        surfaces=pv.Sphere(radius=12, theta_resolution=60, phi_resolution=60),
+    )
+    viewer.set_cursor((0.0, 0.0, 0.0))
+    r0 = np.linalg.norm(viewer._outline_polys[("outline_1", 2)].points[:, :2], axis=1)
+    viewer.set_cursor((0.0, 0.0, 10.0))
+    r1 = np.linalg.norm(viewer._outline_polys[("outline_1", 2)].points[:, :2], axis=1)
+    assert r0.mean() > r1.mean()
+    # above the sphere the outline is empty, and the viewer still renders
+    viewer.set_cursor((0.0, 0.0, 14.0))
+    assert viewer._outline_polys[("outline_1", 2)].n_points == 0
+    viewer.plotter.screenshot()
+    viewer.close()
+
+
+def test_volume_with_outlines_is_not_modified(volumes):
+    from clabtoolkit.volumetools import Volume
+
+    img, parc, affine = volumes
+    vol = Volume(img, affine).add_outline(pv.Sphere(radius=10), name="a", color="blue")
+    viewer = _viewer(
+        image=vol,
+        parcellation=parc,
+        parcellation_affine=affine,
+        surfaces=[pv.Sphere(radius=6)],
+        view3d=False,
+    )
+    assert viewer.outlines == ["a", "outline_2"]
+    assert vol.list_outlines() == ["a"]
+    viewer.plotter.screenshot()
+    viewer.close()
+
+
+def test_surfaces_in_tkras_space_and_3d_surfaces(volumes):
+    img, _, affine = volumes
+    viewer = _viewer(
+        image=img,
+        image_affine=affine,
+        surfaces=pv.Sphere(radius=8),
+        surface_space="tkras",
+        surface_cras=(2.0, 0.0, 0.0),
+        surfaces_3d=True,
+    )
+    np.testing.assert_allclose(
+        viewer._outlines["outline_1"]["mesh"].center, (2, 0, 0), atol=1e-3
+    )
+    viewer.plotter.screenshot()
+    viewer.close()
+
+
+def test_outlines_with_a_parcellation_only(volumes):
+    _, parc, affine = volumes
+    viewer = _viewer(
+        parcellation=parc, parcellation_affine=affine, surfaces=pv.Sphere(radius=8)
+    )
+    assert viewer.outlines == ["outline_1"]
+    viewer.close()
+
+
+def test_viewer_without_surfaces_has_no_outlines(volumes):
+    img, _, affine = volumes
+    viewer = _viewer(image=img, image_affine=affine)
+    assert viewer.outlines == []
+    viewer.toggle_outlines()  # no effect, no error
+    viewer.close()
