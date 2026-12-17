@@ -401,9 +401,13 @@ class TestGeometry:
     def test_outward_normals_of_inverted_faces(self, bare):
         flipped = Surface(vertices=bare.get_vertices(), faces=bare.get_faces()[:, ::-1])
         flipped.compute_normals()
-        assert (np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) < 0).all()
+        assert (
+            np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) < 0
+        ).all()
         flipped.compute_normals(outward=True)
-        assert (np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) > 0).all()
+        assert (
+            np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) > 0
+        ).all()
 
     def test_normal_of_an_isolated_vertex_is_zero(self):
         verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [5, 5, 5]], dtype=float)

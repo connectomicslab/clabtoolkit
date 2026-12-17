@@ -7,9 +7,9 @@ import os
 import tempfile
 import textwrap
 import warnings
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from collections import Counter
 
 import h5py
 import nibabel as nib

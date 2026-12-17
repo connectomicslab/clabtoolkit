@@ -217,7 +217,9 @@ class AnnotParcellation:
         """
 
         if regtable is None:
-            raise ValueError("A colortable (regtable) is required to build the parcellation")
+            raise ValueError(
+                "A colortable (regtable) is required to build the parcellation"
+            )
 
         codes = np.asarray(codes)
         if codes.ndim != 1 or codes.size == 0:

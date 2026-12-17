@@ -494,9 +494,7 @@ class TestConstructionFromData:
         with pytest.raises(ValueError, match=r"\(n_regions, 5\)"):
             AnnotParcellation(codes=[RED], regtable=self.REGTABLE[:, :4])
         with pytest.raises(ValueError, match="2 region names"):
-            AnnotParcellation(
-                codes=[RED], regtable=self.REGTABLE, regnames=["a", "b"]
-            )
+            AnnotParcellation(codes=[RED], regtable=self.REGTABLE, regnames=["a", "b"])
         with pytest.raises(ValueError, match="None of the vertex-wise values"):
             AnnotParcellation(codes=[7, 8], regtable=self.REGTABLE)
 
