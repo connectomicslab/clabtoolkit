@@ -1994,11 +1994,13 @@ class OrthoViewer:
         :meth:`~clabtoolkit.volumetools.Volume.add_outline` and give it as ``image``.
     surface_space : {"scanner", "tkras"}, default "scanner"
         Space of ``surfaces``. FreeSurfer surfaces (pial, white, BEM ``*.surf``) are in
-        tkRAS space: use ``"tkras"``, with ``surface_cras`` unless the image is a
-        FreeSurfer image (.mgz/.mgh).
+        tkRAS space: use ``"tkras"``. The shift to the scanner space of the image
+        is taken from ``surface_cras``, else from the image when it is a FreeSurfer
+        image (.mgz/.mgh), else from the header of the surface files.
     surface_cras : str, Path or array, optional
         A ``talairach.lta`` file, the 3 c_ras values or a 4x4 matrix, for
-        ``surface_space="tkras"`` (see :meth:`Surface.apply_cras`).
+        ``surface_space="tkras"`` (see :meth:`Surface.apply_cras`). Needed only when
+        neither the image nor the surface files record the c_ras.
     surfaces_3d : bool, default False
         Also draw the whole surfaces, semi-transparent, in the 3D view.
 

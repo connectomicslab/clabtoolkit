@@ -198,7 +198,8 @@ widths and masks)::
     OrthoViewer("mri/T1.mgz", surfaces=["surf/lh.pial", "surf/lh.white"],
                 surface_space="tkras").show()
 
-    # On a NIfTI image, give the c_ras (a talairach.lta file or its 3 values)
+    # On a NIfTI image, the c_ras comes from the header of the surface files; give it
+    # (a talairach.lta file or its 3 values) when they do not record it
     OrthoViewer("flash5.nii.gz", surfaces={"inner skull": "bem/inner_skull.surf"},
                 surface_space="tkras", surface_cras="mri/transforms/talairach.lta").show()
 

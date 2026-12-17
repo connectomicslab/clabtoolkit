@@ -13,9 +13,11 @@ Key Features
 - Sampling of the image at world positions (mm), exact for oblique images
 - Outlines of surfaces (``Surface`` objects, surface files, PyVista meshes or vertex/face arrays), with a
   name, a color and a line width
-- Surfaces in FreeSurfer tkRAS space shifted to the scanner space of the image, from a ``talairach.lta``
-  file, the c_ras values or the header of FreeSurfer images (.mgz)
-- A warning when a surface lies mostly outside the image, which usually means a wrong space
+- Surfaces in FreeSurfer tkRAS space shifted to the scanner space of the image, with the c_ras taken
+  from a ``talairach.lta`` file or its values, from the header of FreeSurfer images (.mgz), or from the
+  header of FreeSurfer surface files
+- Warnings for surfaces probably in the wrong space: a FreeSurfer surface file (whose header records a
+  c_ras) given in scanner space, or a surface lying mostly outside the image
 - Masks from closed surfaces (open surfaces are refused, inward faces are flipped) or binary images
 - Axial, coronal and sagittal slices, optionally limited to a box, with the intersection of each outline
 - Outlines drawn by the orthogonal viewer of ``visualizationtools`` (``OrthoViewer``, ``plot_volume``)
@@ -65,7 +67,8 @@ Outlines of FreeSurfer surfaces on the T1 image of the subject::
     # Scroll through the slices: the outlines follow the cursor (key ``o`` hides them)
     OrthoViewer(vol).show()
 
-BEM surfaces on a NIfTI image, with the c_ras of the subject::
+BEM surfaces on a NIfTI image. Surface files written by FreeSurfer record the c_ras in their header;
+for those that do not, give the c_ras of the subject::
 
     vol = Volume("flash5.nii.gz")
     for name in ("inner_skull", "outer_skull", "outer_skin"):
