@@ -1435,6 +1435,8 @@ class BrainPlotter:
         save_path: str | None = None,
         config_file: str | Path | dict = None,
         window_size: tuple[int, int] | None = None,
+        transparent_background: bool = False,
+        scale: int = 1,
     ):
         """
         Plot a scene combining several objects with independent color settings.
@@ -1501,11 +1503,35 @@ class BrainPlotter:
             in the cell output, while windows and saved figures use the size of
             the current monitor.
 
+        transparent_background : bool, default False
+            If True, the background pixels of the saved image get an alpha of 0, so
+            the figure can be placed on any background. Only for raster images
+            (``save_path`` ending in ``.png``, ``.jpg``...; PNG keeps the
+            transparency, JPEG has none); the window shows the background color.
+
+        scale : int, default 1
+            Renders the saved image at ``window_size * scale`` pixels. Text and
+            line widths scale with it, so the figure keeps its proportions:
+            ``window_size=(1200, 1200), scale=2`` gives 2400 x 2400 pixels
+            (20 cm wide at 300 dpi). Only for raster images.
+
         Returns
         -------
         None
             The function does not return any value. It either displays the plot or
             saves it to a file, depending on the parameters provided.
+
+        Raises
+        ------
+        ValueError
+            If ``scale`` is not a positive integer.
+
+        Warns
+        -----
+        UserWarning
+            If ``transparent_background`` or ``scale`` is given while the figure is
+            not saved as a raster image (no ``save_path``, HTML or vector format):
+            the option is ignored.
 
         Notes
         -----
@@ -1523,8 +1549,18 @@ class BrainPlotter:
         >>> scene = vol.cutaway(at, remove) + [
         ...     vol.get_outline_surface(n).clip(at, remove) for n in vol.list_outlines()
         ... ]
-        >>> plotter.plot_scene(scene, views=(-1, 1, 0.8), save_path="cutaway.png")
+        >>> plotter.plot_scene(
+        ...     scene,
+        ...     views=(-1, 1, 0.8),
+        ...     save_path="cutaway.png",
+        ...     window_size=(1200, 1200),
+        ...     scale=2,
+        ...     transparent_background=True,
+        ... )
         """
+
+        # Options of the saved image, checked before any rendering
+        self._check_print_options(save_path, transparent_background, scale)
 
         # Loading custom configuration file if provided
         if config_file is not None:
@@ -1650,7 +1686,76 @@ class BrainPlotter:
                 self._set_subplot_camera(pv_plotter, view_id)
 
         # Handle final rendering - either save, display blocking, or display non-blocking
-        visutils.finalize_plot(pv_plotter, save_mode, save_path, use_threading)
+        visutils.finalize_plot(
+            pv_plotter,
+            save_mode,
+            save_path,
+            use_threading,
+            transparent_background=transparent_background,
+            scale=scale,
+        )
+
+    ###############################################################################################
+    @staticmethod
+    def _check_print_options(
+        save_path: str | None, transparent_background: bool, scale: int
+    ) -> None:
+        """
+        Check the options of a saved image given to plot_scene.
+
+        Parameters
+        ----------
+        save_path : str or None
+            Path of the saved figure, or None when it is displayed.
+
+        transparent_background : bool
+            Whether the background of the saved image is transparent.
+
+        scale : int
+            Factor applied to the window size of the saved image.
+
+        Raises
+        ------
+        ValueError
+            If ``scale`` is not a positive integer.
+
+        Warns
+        -----
+        UserWarning
+            If an option is given but the figure is not saved as a raster image.
+
+        Examples
+        --------
+        >>> BrainPlotter._check_print_options("fig.png", True, 2)  # fine
+        >>> BrainPlotter._check_print_options("fig.png", False, 0)
+        Traceback (most recent call last):
+        ...
+        ValueError: scale must be a positive integer, got 0.
+        """
+        if (
+            isinstance(scale, bool)
+            or not isinstance(scale, (int, np.integer))
+            or scale < 1
+        ):
+            raise ValueError(f"scale must be a positive integer, got {scale!r}.")
+
+        given = []
+        if transparent_background:
+            given.append("transparent_background")
+        if scale != 1:
+            given.append("scale")
+        if given and not visutils.is_raster_path(save_path):
+            target = (
+                "the figure is displayed"
+                if not save_path
+                else f"'{save_path}' is not a raster image"
+            )
+            warnings.warn(
+                f"{' and '.join(given)} only apply to raster images (PNG, ...), "
+                f"and {target}: ignored.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     ###############################################################################################
     def list_available_view_names(self) -> list[str]:

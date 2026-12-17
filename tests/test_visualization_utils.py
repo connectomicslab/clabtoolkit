@@ -61,12 +61,14 @@ class Recorder:
 
     def __init__(self, fail=None):
         self.calls = []
+        self.kwargs = {}
         self.fail = fail or []
         self.shape = (1, 3)
         self.renderers = [object(), object(), None]
 
     def _call(self, name, *args, **kwargs):
         self.calls.append(name)
+        self.kwargs[name] = kwargs
         if name in self.fail:
             raise RuntimeError(f"{name} failed")
         return None
@@ -88,6 +90,47 @@ class TestFinalizePlot:
         vu.finalize_plot(plotter, True, f"/tmp/out.{extension}")
         assert method in plotter.calls and "close" in plotter.calls
         assert "Figure saved to" in capsys.readouterr().out
+
+    def test_screenshot_options(self):
+        plotter = Recorder()
+        vu.finalize_plot(plotter, True, "/tmp/out.png")
+        assert plotter.kwargs["screenshot"] == {
+            "transparent_background": False,
+            "scale": 1,
+        }
+
+        plotter = Recorder()
+        vu.finalize_plot(
+            plotter, True, "/tmp/out.png", transparent_background=True, scale=2
+        )
+        assert plotter.kwargs["screenshot"] == {
+            "transparent_background": True,
+            "scale": 2,
+        }
+
+    def test_vector_output_ignores_the_screenshot_options(self):
+        plotter = Recorder()
+        vu.finalize_plot(
+            plotter, True, "/tmp/out.svg", transparent_background=True, scale=2
+        )
+        assert plotter.kwargs["save_graphic"] == {}
+
+    @pytest.mark.parametrize(
+        "path,expected",
+        [
+            ("fig.png", True),
+            ("FIG.JPG", True),
+            ("fig.tif", True),
+            ("fig.svg", False),
+            ("fig.PDF", False),
+            ("fig.html", False),
+            ("fig.htm", False),
+            (None, False),
+            ("", False),
+        ],
+    )
+    def test_is_raster_path(self, path, expected):
+        assert vu.is_raster_path(path) is expected
 
     @pytest.mark.parametrize("extension", ["html", "htm"])
     def test_html_uses_the_trame_exporter(self, tmp_path, extension, capsys):
@@ -151,17 +194,21 @@ class TestFinalizePlot:
 
     def test_screenshot_is_retried_returning_the_image(self, capsys):
         class Once(Recorder):
-            def screenshot(self, path, return_img=False):
+            def screenshot(self, path, return_img=False, **kwargs):
                 if not return_img:
                     raise RuntimeError("first attempt")
+                self.kwargs["retry"] = kwargs
                 return np.zeros((2, 2))
 
-        vu.finalize_plot(Once(), True, "/tmp/out.png")
+        plotter = Once()
+        vu.finalize_plot(plotter, True, "/tmp/out.png", transparent_background=True)
         assert "alternative method" in capsys.readouterr().out
+        # The retry keeps the options
+        assert plotter.kwargs["retry"] == {"transparent_background": True, "scale": 1}
 
     def test_screenshot_retry_that_fails_too(self, capsys):
         class Never(Recorder):
-            def screenshot(self, path, return_img=False):
+            def screenshot(self, path, return_img=False, **kwargs):
                 raise RuntimeError("no")
 
         vu.finalize_plot(Never(), True, "/tmp/out.png")

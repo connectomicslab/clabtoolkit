@@ -8,6 +8,7 @@ not covered here.
 """
 
 import json
+import warnings
 
 import nibabel as nib
 import numpy as np
@@ -708,7 +709,7 @@ def fake_pyvista(monkeypatch):
         return created[-1]
 
     monkeypatch.setattr(cltvis.pv, "Plotter", make_plotter)
-    monkeypatch.setattr(cltvis.visutils, "finalize_plot", lambda *args: None)
+    monkeypatch.setattr(cltvis.visutils, "finalize_plot", lambda *args, **kwargs: None)
     return created
 
 
@@ -1181,3 +1182,79 @@ class TestDirectionViews:
         assert list(fake_pyvista[0].shape) == [1, 2]
         assert len(fake_pyvista[0].meshes) == 2  # the surface, in each subplot
         assert len(cameras) == 1 and cameras[0]["title"] == "Notch"
+
+
+class TestPrintOptions:
+    """transparent_background and scale of the image saved by plot_scene."""
+
+    def test_options_are_passed_to_finalize_plot(
+        self, plotter, fake_pyvista, monkeypatch, tmp_path
+    ):
+        received = []
+        monkeypatch.setattr(
+            cltvis.visutils,
+            "finalize_plot",
+            lambda *args, **kwargs: received.append(kwargs),
+        )
+        plotter.plot_scene(
+            make_surface(),
+            colorbar=False,
+            save_path=str(tmp_path / "scene.png"),
+            window_size=(300, 300),
+            transparent_background=True,
+            scale=2,
+        )
+        assert received == [{"transparent_background": True, "scale": 2}]
+
+    def test_defaults_keep_an_opaque_image_at_window_size(
+        self, plotter, fake_pyvista, monkeypatch, tmp_path
+    ):
+        received = []
+        monkeypatch.setattr(
+            cltvis.visutils,
+            "finalize_plot",
+            lambda *args, **kwargs: received.append(kwargs),
+        )
+        plotter.plot_scene(
+            make_surface(),
+            colorbar=False,
+            save_path=str(tmp_path / "scene.png"),
+            window_size=(300, 300),
+        )
+        assert received == [{"transparent_background": False, "scale": 1}]
+
+    @pytest.mark.parametrize("scale", [0, -1, 1.5, "2", True, None])
+    def test_invalid_scale(self, plotter, fake_pyvista, scale):
+        with pytest.raises(ValueError, match="positive integer"):
+            plotter.plot_scene(make_surface(), save_path="scene.png", scale=scale)
+        assert fake_pyvista == []  # refused before any rendering
+
+    def test_integer_scale_from_numpy(self):
+        cltvis.BrainPlotter._check_print_options("scene.png", False, np.int64(3))
+
+    @pytest.mark.parametrize(
+        "save_path,options",
+        [
+            (None, {"transparent_background": True}),
+            ("scene.svg", {"transparent_background": True}),
+            ("scene.html", {"scale": 2}),
+        ],
+    )
+    def test_options_ignored_outside_raster_images_warn(
+        self, plotter, fake_pyvista, save_path, options
+    ):
+        with pytest.warns(UserWarning, match="only apply to raster images"):
+            plotter.plot_scene(
+                make_surface(),
+                colorbar=False,
+                save_path=save_path,
+                window_size=(300, 300),
+                **options,
+            )
+
+    def test_no_warning_by_default(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            cltvis.BrainPlotter._check_print_options(None, False, 1)
+            cltvis.BrainPlotter._check_print_options("scene.svg", False, 1)
+            cltvis.BrainPlotter._check_print_options("scene.png", True, 4)

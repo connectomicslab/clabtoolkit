@@ -32,11 +32,15 @@ def volume():
     return vol
 
 
-def _render(scene, path, **kwargs):
+def _render(scene, path, window_size=(500, 500), **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         BrainPlotter().plot_scene(
-            scene, save_path=str(path), window_size=(500, 500), colorbar=False, **kwargs
+            scene,
+            save_path=str(path),
+            window_size=window_size,
+            colorbar=False,
+            **kwargs,
         )
     return np.round(imread(path) * 255).astype(np.uint8)  # PNG read as 0-1 floats
 
@@ -102,3 +106,28 @@ def test_direction_views_look_into_the_notch(volume, tmp_path):
     behind = _render(scene, tmp_path / "behind.png", views=(1, -1, -0.8))
     assert _gray_fraction(into) > 0.05
     assert _gray_fraction(behind) < 0.01
+
+
+def test_transparent_background(volume, tmp_path):
+    (face,) = volume.cutaway((0, 0, 0), "S")
+    img = _render(
+        [face], tmp_path / "clear.png", views="dorsal", transparent_background=True
+    )
+    assert img.shape[-1] == 4  # RGBA
+    corners = img[[0, 0, -1, -1], [0, -1, 0, -1]]
+    assert (corners[:, 3] == 0).all()  # the background is transparent
+    assert img[250, 250, 3] == 255  # the slice, at the center, is opaque
+
+
+def test_opaque_background_by_default(volume, tmp_path):
+    (face,) = volume.cutaway((0, 0, 0), "S")
+    img = _render([face], tmp_path / "opaque.png", views="dorsal")
+    assert img.shape[-1] == 3 or (img[..., 3] == 255).all()
+
+
+def test_scale(volume, tmp_path):
+    (face,) = volume.cutaway((0, 0, 0), "S")
+    img = _render(
+        [face], tmp_path / "scaled.png", window_size=(200, 160), views="dorsal", scale=2
+    )
+    assert img.shape[:2] == (320, 400)  # rows, columns: window_size x 2

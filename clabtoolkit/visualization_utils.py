@@ -220,12 +220,44 @@ def export_html(plotter: pv.Plotter, save_path: str) -> None:
         f.write(buffer.getvalue())
 
 
+# File extensions that finalize_plot saves as HTML or as vector graphics. Any other
+# extension is saved as a raster image (screenshot).
+HTML_EXTENSIONS = (".html", ".htm")
+VECTOR_EXTENSIONS = (".svg", ".pdf", ".eps", ".ps", ".tex")
+
+
+def is_raster_path(save_path: str | None) -> bool:
+    """
+    Tell whether finalize_plot saves a path as a raster image (screenshot).
+
+    Parameters
+    ----------
+    save_path : str or None
+        Path of the saved figure, or None when the figure is displayed.
+
+    Returns
+    -------
+    bool
+        False for None, HTML and vector extensions; True otherwise.
+
+    Examples
+    --------
+    >>> is_raster_path("figure.png"), is_raster_path("figure.svg"), is_raster_path(None)
+    (True, False, False)
+    """
+    if not save_path:
+        return False
+    return not str(save_path).lower().endswith(HTML_EXTENSIONS + VECTOR_EXTENSIONS)
+
+
 #################################################################################################
 def finalize_plot(
     plotter: pv.Plotter,
     save_mode: bool,
     save_path: str | None,
     use_threading: bool = False,
+    transparent_background: bool = False,
+    scale: int = 1,
 ) -> None:
     """
     Handle final rendering - either save or display the plot.
@@ -244,10 +276,19 @@ def finalize_plot(
     use_threading : bool, default False
         If True, display plot in separate thread (non-blocking mode).
         Only applies when save_mode is False.
+
+    transparent_background : bool, default False
+        If True, the background pixels of a saved raster image (PNG, ...) get an
+        alpha of 0. Ignored for HTML, vector formats and display.
+
+    scale : int, default 1
+        Factor applied to the window size when saving a raster image: the image is
+        rendered at ``window_size * scale``. Ignored for HTML, vector formats and
+        display.
     """
     if save_mode and save_path:
 
-        if save_path.lower().endswith((".html", ".htm")):
+        if save_path.lower().endswith(HTML_EXTENSIONS):
             # Save as HTML
             try:
                 export_html(plotter, save_path)
@@ -258,7 +299,7 @@ def finalize_plot(
             finally:
                 plotter.close()
 
-        elif save_path.lower().endswith((".svg", ".pdf", ".eps", ".ps", ".tex")):
+        elif save_path.lower().endswith(VECTOR_EXTENSIONS):
             # Save as vector graphic
             try:
                 plotter.save_graphic(save_path)
@@ -271,14 +312,20 @@ def finalize_plot(
         else:
             # Save mode - render and save without displaying
             plotter.render()
+            screenshot_options = {
+                "transparent_background": transparent_background,
+                "scale": scale,
+            }
             try:
-                plotter.screenshot(save_path)
+                plotter.screenshot(save_path, **screenshot_options)
                 print(f"Figure saved to: {save_path}")
             except Exception as e:
                 print(f"Error saving screenshot: {e}")
                 # Try alternative approach
                 try:
-                    img = plotter.screenshot(save_path, return_img=True)
+                    img = plotter.screenshot(
+                        save_path, return_img=True, **screenshot_options
+                    )
                     if img is not None:
                         print(f"Figure saved to: {save_path} (alternative method)")
                 except Exception as e2:
