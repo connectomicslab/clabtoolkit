@@ -302,7 +302,12 @@ class BrainPlotter:
     def _add_object_to_plotter(
         self,
         plotter: pv.Plotter,
-        obj: cltsurf.Surface | clttract.Tractogram | cltpts.PointsCloud,
+        obj: (
+            cltsurf.Surface
+            | clttract.Tractogram
+            | cltpts.PointsCloud
+            | cltvol.ImageSlice
+        ),
         use_opacity: bool = True,
         opacity: float = None,
     ) -> None:
@@ -317,7 +322,7 @@ class BrainPlotter:
         plotter : pv.Plotter
             Plotter instance. The target subplot must be selected beforehand.
 
-        obj : Surface, Tractogram or PointsCloud
+        obj : Surface, Tractogram, PointsCloud or ImageSlice
             Object to render. It must already contain its "rgba" colors.
 
         use_opacity : bool, default True
@@ -330,7 +335,7 @@ class BrainPlotter:
         Raises
         ------
         TypeError
-            If the object is not a Surface, Tractogram or PointsCloud.
+            If the object is not a Surface, Tractogram, PointsCloud or ImageSlice.
         """
 
         # Common appearance settings shared by all the object types
@@ -417,9 +422,42 @@ class BrainPlotter:
                 **mesh_kwargs,
             )
 
+        elif isinstance(obj, cltvol.ImageSlice):
+            if obj.is_empty:  # nothing left of the plane (e.g. outside the mask)
+                return
+            mesh = obj.mesh.copy()
+            mesh.point_data["rgba"] = self._prepare_rgba(
+                mesh.point_data["rgba"], use_opacity, opacity
+            )
+            # No lighting: the gray levels of an image must not change with the angle
+            plotter.add_mesh(
+                mesh, scalars="rgba", rgb=True, lighting=False, show_scalar_bar=False
+            )
+
+            # Outlines as tubes: the plane cuts them in half, so they show from either
+            # side of the slice, and their size (mm) follows the figure when printed
+            slices_conf = self.objs_conf.get("slices", {})
+            radius_scale = slices_conf.get("outline_radius_scale", 0.25)
+            n_sides = slices_conf.get("outline_tube_sides", 12)
+            for outline in obj.outlines.values():
+                lines = outline["mesh"]
+                if lines.n_points == 0:
+                    continue
+                tube = lines.tube(
+                    radius=outline["width"] * radius_scale, n_sides=n_sides
+                )
+                plotter.add_mesh(
+                    tube,
+                    color=outline["color"],
+                    opacity=1.0 if opacity is None or not use_opacity else opacity,
+                    smooth_shading=True,
+                    show_scalar_bar=False,
+                )
+
         else:
             raise TypeError(
-                f"Objects to plot must be Surface, Tractogram or PointsCloud instances, got {type(obj).__name__}."
+                "Objects to plot must be Surface, Tractogram, PointsCloud or ImageSlice "
+                f"instances, got {type(obj).__name__}."
             )
 
     ###############################################################################################
@@ -477,6 +515,135 @@ class BrainPlotter:
             return f"Right hemisphere: {view_name} view"
 
         return f"{view_name} view"
+
+    ###############################################################################################
+    @staticmethod
+    def _parse_scene_views(views: Any) -> tuple[list[str], list[dict]]:
+        """
+        Split the views of a scene into view names and views given as a direction.
+
+        Parameters
+        ----------
+        views : str, sequence of 3 numbers, dict or list of them
+            See ``views`` in :meth:`plot_scene`.
+
+        Returns
+        -------
+        names : list of str
+            The named views (view names or layout names), in their order.
+        directions : list of dict
+            The direction views, in their order, as ``{"direction", "up", "zoom",
+            "title"}`` with unit vectors.
+
+        Raises
+        ------
+        ValueError
+            If a direction view is not valid.
+        """
+
+        def is_direction(item) -> bool:
+            if isinstance(item, (str, dict)):
+                return False
+            try:
+                arr = np.asarray(item, dtype=float)
+            except (TypeError, ValueError):
+                return False
+            return arr.shape == (3,)
+
+        def unit(vector, what: str) -> np.ndarray:
+            try:
+                arr = np.asarray(vector, dtype=float).ravel()
+            except (TypeError, ValueError):
+                arr = np.array([])
+            if arr.size != 3 or not np.all(np.isfinite(arr)):
+                raise ValueError(
+                    f"The {what} of a view must be 3 numbers (x, y, z), got {vector!r}."
+                )
+            norm = np.linalg.norm(arr)
+            if norm == 0:
+                raise ValueError(f"The {what} of a view cannot be zero.")
+            return arr / norm
+
+        def parse_direction(item) -> dict:
+            settings = item if isinstance(item, dict) else {"direction": item}
+            unknown = set(settings) - {"direction", "up", "zoom", "title"}
+            if unknown:
+                raise ValueError(
+                    f"Unknown keys {sorted(unknown)} in a view: use 'direction', 'up', "
+                    "'zoom' and 'title'."
+                )
+            if "direction" not in settings:
+                raise ValueError("A view given as a dict needs a 'direction'.")
+            direction = unit(settings["direction"], "direction")
+            if settings.get("up") is not None:
+                up = unit(settings["up"], "up direction")
+            elif abs(direction[2]) > 0.999:
+                up = np.array([0.0, 1.0, 0.0])  # seen from above or below: anterior up
+            else:
+                up = np.array([0.0, 0.0, 1.0])
+            if np.linalg.norm(np.cross(direction, up)) < 1e-6:
+                raise ValueError(
+                    "The up direction of a view cannot be parallel to its direction."
+                )
+            zoom = float(settings.get("zoom", 1.0))
+            if zoom <= 0:
+                raise ValueError(f"The zoom of a view must be positive, got {zoom}.")
+            return {
+                "direction": direction,
+                "up": up,
+                "zoom": zoom,
+                "title": str(settings.get("title", "") or ""),
+            }
+
+        if isinstance(views, (str, dict)) or is_direction(views):
+            items = [views]
+        elif isinstance(views, (list, tuple)):
+            items = list(views)
+        else:
+            raise ValueError(
+                "views must be a view name, a direction (dx, dy, dz), a dict with a "
+                "'direction', or a list of them."
+            )
+
+        names, directions = [], []
+        for item in items:
+            if isinstance(item, str):
+                names.append(item)
+            elif isinstance(item, dict) or is_direction(item):
+                directions.append(parse_direction(item))
+            else:
+                raise ValueError(
+                    f"Invalid view {item!r}: give a view name, a direction (dx, dy, dz) "
+                    "or a dict with a 'direction'."
+                )
+        return names, directions
+
+    ###############################################################################################
+    @staticmethod
+    def _set_direction_camera(plotter: pv.Plotter, settings: dict) -> None:
+        """
+        Look at the objects of the current subplot from a direction.
+
+        Parameters
+        ----------
+        plotter : pv.Plotter
+            Plotter instance. The target subplot must be selected and its objects added.
+        settings : dict
+            A direction view from :meth:`_parse_scene_views`: the camera is placed
+            along ``direction`` from the center of the objects, with ``up`` upward,
+            then fitted to the objects and zoomed by ``zoom``.
+        """
+        bounds = np.asarray(plotter.renderer.bounds, dtype=float)
+        lo, hi = bounds[0::2], bounds[1::2]
+        focal = (lo + hi) / 2
+        distance = max(float(np.linalg.norm(hi - lo)), 1.0)
+        plotter.camera_position = [
+            tuple(focal + settings["direction"] * distance),
+            tuple(focal),
+            tuple(settings["up"]),
+        ]
+        plotter.reset_camera()  # fits the objects, keeps the direction
+        plotter.camera.zoom(settings["zoom"])
 
     ###############################################################################################
     def _remove_duplicated_views(self, view_ids: list[str]) -> list[str]:
@@ -1252,10 +1419,14 @@ class BrainPlotter:
     def plot_scene(
         self,
         scene_objects: (
-            cltsurf.Surface | clttract.Tractogram | cltpts.PointsCloud | list
+            cltsurf.Surface
+            | clttract.Tractogram
+            | cltpts.PointsCloud
+            | cltvol.ImageSlice
+            | list
         ),
         scene_config: dict = None,
-        views: str | list[str] = "dorsal",
+        views: str | tuple | dict | list = "dorsal",
         notebook: bool = False,
         colorbar: bool = True,
         colorbar_position: str = "right",
@@ -1264,6 +1435,8 @@ class BrainPlotter:
         save_path: str | None = None,
         config_file: str | Path | dict = None,
         window_size: tuple[int, int] | None = None,
+        transparent_background: bool = False,
+        scale: int = 1,
     ):
         """
         Plot a scene combining several objects with independent color settings.
@@ -1274,18 +1447,30 @@ class BrainPlotter:
 
         Parameters
         ----------
-        scene_objects : Surface, Tractogram, PointsCloud or List
+        scene_objects : Surface, Tractogram, PointsCloud, ImageSlice or List
             Object or list of objects composing the scene. All of them are rendered
-            on every requested view.
+            on every requested view. An :class:`~clabtoolkit.volumetools.ImageSlice`
+            (from :meth:`Volume.get_slice <clabtoolkit.volumetools.Volume.get_slice>` or
+            :meth:`Volume.cutaway <clabtoolkit.volumetools.Volume.cutaway>`) is drawn
+            in gray between the display limits of its volume, without lighting, with
+            its outlines as tubes; its map is ``"intensity"``.
 
         scene_config : Dict, optional
             Per-object plotting settings (map name, colormap, value limits, value
             range, range color and opacity). Missing entries are completed with
             default values.
 
-        views : str or List[str], default "dorsal"
+        views : str, tuple, dict or list, default "dorsal"
             Views to display. It can be a single view, a list of views or the name
-            of one of the available layouts.
+            of one of the available layouts. A view can also be given as a
+            direction: 3 numbers ``(dx, dy, dz)``, the direction from the objects
+            toward the viewer in world axes (x right, y anterior, z superior), e.g.
+            ``(-1, 1, 0.8)`` to look from the left-anterior-superior side into a
+            ``"LAS"`` cutaway; or a dict ``{"direction": (dx, dy, dz), "up": (ux, uy,
+            uz), "zoom": 1.0, "title": ""}`` where only ``"direction"`` is required
+            (``up`` is the world direction shown upward, +z by default, +y for views
+            from above or below). The camera then frames all the objects. In a list
+            mixing names and directions, the named views come first.
 
         notebook : bool, default False
             Whether to render the plot in a Jupyter notebook environment.
@@ -1318,11 +1503,35 @@ class BrainPlotter:
             in the cell output, while windows and saved figures use the size of
             the current monitor.
 
+        transparent_background : bool, default False
+            If True, the background pixels of the saved image get an alpha of 0, so
+            the figure can be placed on any background. Only for raster images
+            (``save_path`` ending in ``.png``, ``.jpg``...; PNG keeps the
+            transparency, JPEG has none); the window shows the background color.
+
+        scale : int, default 1
+            Renders the saved image at ``window_size * scale`` pixels. Text and
+            line widths scale with it, so the figure keeps its proportions:
+            ``window_size=(1200, 1200), scale=2`` gives 2400 x 2400 pixels
+            (20 cm wide at 300 dpi). Only for raster images.
+
         Returns
         -------
         None
             The function does not return any value. It either displays the plot or
             saves it to a file, depending on the parameters provided.
+
+        Raises
+        ------
+        ValueError
+            If ``scale`` is not a positive integer.
+
+        Warns
+        -----
+        UserWarning
+            If ``transparent_background`` or ``scale`` is given while the figure is
+            not saved as a raster image (no ``save_path``, HTML or vector format):
+            the option is ignored.
 
         Notes
         -----
@@ -1334,7 +1543,24 @@ class BrainPlotter:
         --------
         >>> plotter = BrainPlotter()
         >>> plotter.plot_scene([surf_lh, tractogram], views="merg-dorsal")
+        >>>
+        >>> # A cutaway seen from the left-anterior-superior side, into the notch
+        >>> at, remove = (0, 10, 20), "LAS"
+        >>> scene = vol.cutaway(at, remove) + [
+        ...     vol.get_outline_surface(n).clip(at, remove) for n in vol.list_outlines()
+        ... ]
+        >>> plotter.plot_scene(
+        ...     scene,
+        ...     views=(-1, 1, 0.8),
+        ...     save_path="cutaway.png",
+        ...     window_size=(1200, 1200),
+        ...     scale=2,
+        ...     transparent_background=True,
+        ... )
         """
+
+        # Options of the saved image, checked before any rendering
+        self._check_print_options(save_path, transparent_background, scale)
 
         # Loading custom configuration file if provided
         if config_file is not None:
@@ -1354,13 +1580,25 @@ class BrainPlotter:
             scene_objects, maps_config=scene_config
         )
 
-        valid_views = visutils.get_views_to_plot(self, views, ["lh", "rh"])
+        # Named views (from the views configuration) and views given as a direction
+        view_names, direction_views = self._parse_scene_views(views)
+        valid_views = []
+        if view_names:
+            valid_views = visutils.get_views_to_plot(self, view_names, ["lh", "rh"])
 
-        # A scene draws every object on every view, so two view identifiers sharing
-        # the same camera, such as "lh-dorsal" and "rh-dorsal", would only produce
-        # duplicated subplots.
-        valid_views = self._remove_duplicated_views(valid_views)
+            # A scene draws every object on every view, so two view identifiers sharing
+            # the same camera, such as "lh-dorsal" and "rh-dorsal", would only produce
+            # duplicated subplots.
+            valid_views = self._remove_duplicated_views(valid_views)
         subplot_titles = self._build_scene_titles(valid_views)
+
+        # Direction views come after the named ones, with their own ids and titles
+        direction_settings = {}
+        for i, settings in enumerate(direction_views, start=1):
+            view_id = f"direction-{i}"
+            direction_settings[view_id] = settings
+            valid_views.append(view_id)
+            subplot_titles.append(settings["title"])
 
         colorbar_size = self.figure_conf["colorbar_size"]
 
@@ -1425,25 +1663,99 @@ class BrainPlotter:
             # Set background color from figure configuration
             pv_plotter.set_background(self.figure_conf["background_color"])
 
-            pv_plotter.add_text(
-                subplot_titles[view_idx],
-                font_size=self.figure_conf["title_font_size"],
-                position="upper_edge",
-                color=self.figure_conf["title_font_color"],
-                shadow=self.figure_conf["title_shadow"],
-                font=self.figure_conf["title_font_type"],
-            )
+            if subplot_titles[view_idx]:
+                pv_plotter.add_text(
+                    subplot_titles[view_idx],
+                    font_size=self.figure_conf["title_font_size"],
+                    position="upper_edge",
+                    color=self.figure_conf["title_font_color"],
+                    shadow=self.figure_conf["title_shadow"],
+                    font=self.figure_conf["title_font_type"],
+                )
 
             for tmp_obj, opacity in zip(prep_obj, obj_opacities, strict=False):
                 self._add_object_to_plotter(
                     pv_plotter, tmp_obj, use_opacity, opacity=opacity
                 )
 
-            # Set the camera view
-            self._set_subplot_camera(pv_plotter, valid_views[view_idx])
+            # Set the camera view (after the objects: a direction view fits them)
+            view_id = valid_views[view_idx]
+            if view_id in direction_settings:
+                self._set_direction_camera(pv_plotter, direction_settings[view_id])
+            else:
+                self._set_subplot_camera(pv_plotter, view_id)
 
         # Handle final rendering - either save, display blocking, or display non-blocking
-        visutils.finalize_plot(pv_plotter, save_mode, save_path, use_threading)
+        visutils.finalize_plot(
+            pv_plotter,
+            save_mode,
+            save_path,
+            use_threading,
+            transparent_background=transparent_background,
+            scale=scale,
+        )
+
+    ###############################################################################################
+    @staticmethod
+    def _check_print_options(
+        save_path: str | None, transparent_background: bool, scale: int
+    ) -> None:
+        """
+        Check the options of a saved image given to plot_scene.
+
+        Parameters
+        ----------
+        save_path : str or None
+            Path of the saved figure, or None when it is displayed.
+
+        transparent_background : bool
+            Whether the background of the saved image is transparent.
+
+        scale : int
+            Factor applied to the window size of the saved image.
+
+        Raises
+        ------
+        ValueError
+            If ``scale`` is not a positive integer.
+
+        Warns
+        -----
+        UserWarning
+            If an option is given but the figure is not saved as a raster image.
+
+        Examples
+        --------
+        >>> BrainPlotter._check_print_options("fig.png", True, 2)  # fine
+        >>> BrainPlotter._check_print_options("fig.png", False, 0)
+        Traceback (most recent call last):
+        ...
+        ValueError: scale must be a positive integer, got 0.
+        """
+        if (
+            isinstance(scale, bool)
+            or not isinstance(scale, (int, np.integer))
+            or scale < 1
+        ):
+            raise ValueError(f"scale must be a positive integer, got {scale!r}.")
+
+        given = []
+        if transparent_background:
+            given.append("transparent_background")
+        if scale != 1:
+            given.append("scale")
+        if given and not visutils.is_raster_path(save_path):
+            target = (
+                "the figure is displayed"
+                if not save_path
+                else f"'{save_path}' is not a raster image"
+            )
+            warnings.warn(
+                f"{' and '.join(given)} only apply to raster images (PNG, ...), "
+                f"and {target}: ignored.",
+                UserWarning,
+                stacklevel=3,
+            )
 
     ###############################################################################################
     def list_available_view_names(self) -> list[str]:

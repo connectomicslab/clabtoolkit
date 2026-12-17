@@ -10,6 +10,7 @@ Key Features
 - Annotation (parcellation) integration and display
 - Mesh geometry queries: vertices, faces, edges and normals
 - Volume-to-surface projection of 3D/4D data
+- Cutting a surface open (half, quarter or octant) for cutaway figures
 - Interactive 3D plotting with PyVista
 - Export to FreeSurfer, OBJ and PyVista formats
 
@@ -46,6 +47,7 @@ Geometry:
 - ``get_bounding_box()``: Axis-aligned bounding box of the mesh
 - ``apply_affine()`` / ``apply_cras()``: Transform the mesh
 - ``smooth()``: Taubin smoothing of the mesh
+- ``clip()``: Cut away the part of the surface beyond a point, along one to three axes
 
 Overlays and Annotations:
 - ``load_scalar_maps()``: Load and attach scalar data to the surface
@@ -70,6 +72,8 @@ Main Functions
 --------------
 - ``merge_surfaces()``: Merge multiple surfaces into one
 - ``create_surface_colortable()``: Build a colour table for surface regions
+- ``parse_remove()``: Read the letters of a cut (``"S"``, ``"AS"``, ``"LAS"``) as axes and sides
+- ``cut_box()``: The box removed by a cut, within given bounds
 
 Common Usage Examples
 ---------------------
@@ -122,6 +126,17 @@ Mesh geometry::
     surface.compute_normals()
     normals = surface.get_normals()
     boundary = surface.get_boundary_edges()
+
+Cutting a surface open::
+
+    # Remove everything above z = 20 mm, or the left-anterior-superior octant of (0, 10, 20)
+    top_removed = surface.clip((0, 0, 20), "S")
+    notched = surface.clip((0, 10, 20), "LAS")
+
+    # The letters: R/L along x, A/P along y, S/I along z, at most one per axis.
+    # The surface is copied (inplace=True cuts it instead); its maps are kept, and the
+    # labels of an annotation are taken from the nearest original vertex, not interpolated.
+    # See the volumetools module for cutaway figures with the image in the cut.
 
 Volume-to-surface mapping::
 

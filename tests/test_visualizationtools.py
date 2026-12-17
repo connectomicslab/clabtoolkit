@@ -8,6 +8,7 @@ not covered here.
 """
 
 import json
+import warnings
 
 import nibabel as nib
 import numpy as np
@@ -17,7 +18,9 @@ import clabtoolkit.parcellationtools as cltparc
 import clabtoolkit.pointstools as cltpts
 import clabtoolkit.surfacetools as cltsurf
 import clabtoolkit.tracttools as clttract
+import clabtoolkit.visualization_utils as visutils
 import clabtoolkit.visualizationtools as cltvis
+import clabtoolkit.volumetools as cltvol
 
 ALL_LAYOUTS = [
     "8_views",
@@ -706,7 +709,7 @@ def fake_pyvista(monkeypatch):
         return created[-1]
 
     monkeypatch.setattr(cltvis.pv, "Plotter", make_plotter)
-    monkeypatch.setattr(cltvis.visutils, "finalize_plot", lambda *args: None)
+    monkeypatch.setattr(cltvis.visutils, "finalize_plot", lambda *args, **kwargs: None)
     return created
 
 
@@ -994,3 +997,264 @@ class TestSurfacePlot:
         assert config and full
         make_surface().plot(maps="A", config=full)
         assert fake_pyvista[0].meshes
+
+
+######################################################################################################
+# Image slices in plot_scene
+######################################################################################################
+def make_volume():
+    """Distance to the center (mm) on a 2 mm grid, a red outline sphere and a mask sphere."""
+    pv = pytest.importorskip("pyvista")
+    x, y, z = np.mgrid[:40, :40, :40]
+    data = 2.0 * np.sqrt((x - 20) ** 2 + (y - 20) ** 2 + (z - 20) ** 2)
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    affine[:3, 3] = -40
+    vol = cltvol.Volume(data, affine)
+    vol.add_outline(pv.Sphere(radius=20), name="s", color="red", width=2)
+    vol.set_mask(pv.Sphere(radius=30, theta_resolution=40, phi_resolution=40))
+    return vol
+
+
+@pytest.fixture
+def image_slice():
+    return make_volume().cutaway((0, 0, 0), "S")[0]
+
+
+class TestImageSliceInScenes:
+    def test_default_configuration_is_gray_between_the_display_limits(
+        self, image_slice
+    ):
+        config = visutils.create_final_object_config(
+            [image_slice, make_surface()], maps_config=None
+        )
+        assert config[0]["map_name"] == "default"
+        assert config[0]["colormap"] == "gray"
+        assert config[0]["v_limits"] == pytest.approx(image_slice.clim)
+
+    def test_configuration_by_map_name_and_by_index(self, image_slice):
+        config = visutils.create_final_object_config(
+            [image_slice],
+            maps_config={
+                "intensity": {"objects": [0], "colormap": "bone", "v_limits": (0, 50)}
+            },
+        )
+        assert config[0]["colormap"] == "bone"
+        assert config[0]["v_limits"] == (0, 50)
+        config = visutils.create_final_object_config(
+            [image_slice], maps_config={0: {"map_name": "intensity", "opacity": 0.5}}
+        )
+        assert config[0]["colormap"] == "gray" and config[0]["opacity"] == 0.5
+
+    def test_colors_are_added_to_a_copy(self, image_slice):
+        colored = visutils.prepare_obj_for_plotting(
+            image_slice, "default", "gray", vmin=0, vmax=40
+        )
+        assert colored is not image_slice
+        assert "rgba" not in image_slice.mesh.point_data
+        rgb = np.asarray(colored.mesh.point_data["rgba"], dtype=float)
+        assert np.allclose(rgb[:, 0], rgb[:, 1]) and np.allclose(rgb[:, 1], rgb[:, 2])
+        # gray levels follow the intensities
+        order = np.argsort(colored.intensity)
+        assert np.all(np.diff(rgb[order, 0]) >= 0)
+        assert rgb[order[0], 0] < rgb[order[-1], 0]
+
+    def test_unknown_map_of_a_slice(self, image_slice):
+        with pytest.raises(ValueError, match="only the 'intensity' map"):
+            visutils.prepare_obj_for_plotting(image_slice, "thickness", "gray")
+
+    def test_slice_and_its_outline_tubes(self, plotter, fake, image_slice):
+        colored = visutils.prepare_obj_for_plotting(image_slice, "default", "gray")
+        plotter._add_object_to_plotter(fake, colored, opacity=0.5)
+        (kind, args, kwargs), *tubes = fake.calls
+        assert kind == "mesh" and kwargs["lighting"] is False and kwargs["rgb"]
+        # colors are 0-255 integers: opacity 0.5 gives an alpha of 127
+        assert np.allclose(
+            np.asarray(args[0].point_data["rgba"])[:, 3], 0.5 * 255, atol=1
+        )
+        assert len(tubes) == 1  # one outline
+        tube_kwargs = tubes[0][2]
+        assert tube_kwargs["color"] == (1.0, 0.0, 0.0)
+        # tube radius: width x outline_radius_scale
+        tube = tubes[0][1][0]
+        rim = image_slice.outlines["s"]["mesh"]
+        assert tube.bounds[5] - tube.bounds[4] == pytest.approx(2 * 2 * 0.25, rel=0.05)
+        assert tube.n_points > rim.n_points
+
+    def test_empty_slice_draws_nothing(self, plotter, fake):
+        vol = make_volume()
+        vol.set_mask(pytest.importorskip("pyvista").Sphere(radius=5))
+        empty = vol.cutaway((0, 0, 30), "S")[0]
+        assert empty.is_empty
+        colored = visutils.prepare_obj_for_plotting(empty, "default", "gray")
+        plotter._add_object_to_plotter(fake, colored)
+        assert fake.calls == []
+
+    def test_configuration_without_a_slices_section(self, plotter, fake, image_slice):
+        plotter.objs_conf.pop("slices")
+        colored = visutils.prepare_obj_for_plotting(image_slice, "default", "gray")
+        plotter._add_object_to_plotter(fake, colored)
+        assert len(fake.calls) == 2
+
+    def test_plot_scene_with_slices_and_surfaces(self, plotter, fake_pyvista):
+        vol = make_volume()
+        faces = vol.cutaway((0, 0, 0), "LAS")
+        shell = vol.get_outline_surface("s").clip((0, 0, 0), "LAS")
+        plotter.plot_scene(faces + [shell], views="dorsal", window_size=(600, 600))
+        # 3 slices, 3 rims and the shell
+        assert len(fake_pyvista[0].meshes) == 7
+        assert all("rgba" not in face.mesh.point_data for face in faces)
+
+
+######################################################################################################
+# Views given as a direction in plot_scene
+######################################################################################################
+class TestDirectionViews:
+    parse = staticmethod(cltvis.BrainPlotter._parse_scene_views)
+
+    def test_names_are_unchanged(self):
+        assert self.parse("dorsal") == (["dorsal"], [])
+        assert self.parse(["lateral", "medial"]) == (["lateral", "medial"], [])
+        assert self.parse("8_views") == (["8_views"], [])
+
+    @pytest.mark.parametrize(
+        "views", [(-1, 1, 0.8), [-1, 1, 0.8], np.array([-1, 1, 0.8])]
+    )
+    def test_a_direction(self, views):
+        names, directions = self.parse(views)
+        assert names == [] and len(directions) == 1
+        d = directions[0]
+        np.testing.assert_allclose(
+            d["direction"], np.array([-1, 1, 0.8]) / np.sqrt(2.64)
+        )
+        np.testing.assert_allclose(d["up"], (0, 0, 1))
+        assert d["zoom"] == 1.0 and d["title"] == ""
+
+    def test_view_from_above_has_anterior_up(self):
+        (d,) = self.parse((0, 0, 1))[1]
+        np.testing.assert_allclose(d["up"], (0, 1, 0))
+
+    def test_a_dict(self):
+        (d,) = self.parse(
+            {"direction": (1, 0, 0), "up": (0, 0, 2), "zoom": 1.5, "title": "Right"}
+        )[1]
+        np.testing.assert_allclose(d["direction"], (1, 0, 0))
+        np.testing.assert_allclose(d["up"], (0, 0, 1))
+        assert d["zoom"] == 1.5 and d["title"] == "Right"
+
+    def test_a_mixed_list(self):
+        names, directions = self.parse(["lateral", (1, 0, 0), {"direction": (0, 1, 0)}])
+        assert names == ["lateral"]
+        np.testing.assert_allclose(directions[0]["direction"], (1, 0, 0))
+        np.testing.assert_allclose(directions[1]["direction"], (0, 1, 0))
+
+    @pytest.mark.parametrize(
+        "views,match",
+        [
+            ([(1, 0)], "Invalid view"),
+            ((0, 0, 0), "cannot be zero"),
+            ({"direction": (0, 0, 1), "up": (0, 0, -3)}, "parallel"),
+            ({"direction": (1, 0, 0), "angle": 3}, "Unknown keys"),
+            ({"up": (0, 0, 1)}, "needs a 'direction'"),
+            ({"direction": (1, 0, 0), "zoom": 0}, "positive"),
+            ({"direction": (1, 0, np.nan)}, "3 numbers"),
+            (5, "views must be"),
+        ],
+    )
+    def test_invalid_views(self, views, match):
+        with pytest.raises(ValueError, match=match):
+            self.parse(views)
+
+    def test_plot_scene_with_a_name_and_a_direction(
+        self, plotter, fake_pyvista, monkeypatch
+    ):
+        cameras = []
+        monkeypatch.setattr(
+            cltvis.BrainPlotter,
+            "_set_direction_camera",
+            staticmethod(lambda pl, settings: cameras.append(settings)),
+        )
+        plotter.plot_scene(
+            make_surface(),
+            views=["dorsal", {"direction": (-1, 1, 0.8), "title": "Notch"}],
+            colorbar=False,
+            window_size=(600, 300),
+        )
+        assert list(fake_pyvista[0].shape) == [1, 2]
+        assert len(fake_pyvista[0].meshes) == 2  # the surface, in each subplot
+        assert len(cameras) == 1 and cameras[0]["title"] == "Notch"
+
+
+class TestPrintOptions:
+    """transparent_background and scale of the image saved by plot_scene."""
+
+    def test_options_are_passed_to_finalize_plot(
+        self, plotter, fake_pyvista, monkeypatch, tmp_path
+    ):
+        received = []
+        monkeypatch.setattr(
+            cltvis.visutils,
+            "finalize_plot",
+            lambda *args, **kwargs: received.append(kwargs),
+        )
+        plotter.plot_scene(
+            make_surface(),
+            colorbar=False,
+            save_path=str(tmp_path / "scene.png"),
+            window_size=(300, 300),
+            transparent_background=True,
+            scale=2,
+        )
+        assert received == [{"transparent_background": True, "scale": 2}]
+
+    def test_defaults_keep_an_opaque_image_at_window_size(
+        self, plotter, fake_pyvista, monkeypatch, tmp_path
+    ):
+        received = []
+        monkeypatch.setattr(
+            cltvis.visutils,
+            "finalize_plot",
+            lambda *args, **kwargs: received.append(kwargs),
+        )
+        plotter.plot_scene(
+            make_surface(),
+            colorbar=False,
+            save_path=str(tmp_path / "scene.png"),
+            window_size=(300, 300),
+        )
+        assert received == [{"transparent_background": False, "scale": 1}]
+
+    @pytest.mark.parametrize("scale", [0, -1, 1.5, "2", True, None])
+    def test_invalid_scale(self, plotter, fake_pyvista, scale):
+        with pytest.raises(ValueError, match="positive integer"):
+            plotter.plot_scene(make_surface(), save_path="scene.png", scale=scale)
+        assert fake_pyvista == []  # refused before any rendering
+
+    def test_integer_scale_from_numpy(self):
+        cltvis.BrainPlotter._check_print_options("scene.png", False, np.int64(3))
+
+    @pytest.mark.parametrize(
+        "save_path,options",
+        [
+            (None, {"transparent_background": True}),
+            ("scene.svg", {"transparent_background": True}),
+            ("scene.html", {"scale": 2}),
+        ],
+    )
+    def test_options_ignored_outside_raster_images_warn(
+        self, plotter, fake_pyvista, save_path, options
+    ):
+        with pytest.warns(UserWarning, match="only apply to raster images"):
+            plotter.plot_scene(
+                make_surface(),
+                colorbar=False,
+                save_path=save_path,
+                window_size=(300, 300),
+                **options,
+            )
+
+    def test_no_warning_by_default(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            cltvis.BrainPlotter._check_print_options(None, False, 1)
+            cltvis.BrainPlotter._check_print_options("scene.svg", False, 1)
+            cltvis.BrainPlotter._check_print_options("scene.png", True, 4)
