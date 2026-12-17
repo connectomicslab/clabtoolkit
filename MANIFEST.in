@@ -35,6 +35,9 @@ recursive-include usage_examples *.ipynb *.py *.md
 # EXCLUDE tests data completely
 prune tests
 
+# Developer scripts that build and test the package from a git checkout
+prune scripts
+
 # Build output and tool caches must never reach the sdist
 prune docs/build
 prune usage_examples/nilearn_cache
