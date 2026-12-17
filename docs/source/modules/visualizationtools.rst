@@ -16,6 +16,8 @@ Key Features
 - Carpet plots for time series data
 - Interactive orthogonal viewer (axial, coronal, sagittal and 3D) for images and
   parcellations
+- Scenes with image slices, cut surfaces and oblique camera directions, for cutaway
+  figures
 
 API reference
 -------------
@@ -35,7 +37,7 @@ A comprehensive brain surface visualization tool using PyVista. Configuration is
 Plotting:
 - ``plot()``: Render one or more objects with the requested views
 - ``plot_hemispheres()``: Render left and right hemispheres side by side
-- ``plot_scene()``: Render a configured scene of multiple objects
+- ``plot_scene()``: Render a configured scene of multiple objects (surfaces, tractograms, point clouds, image slices)
 
 Display and output options shared by the three plotting methods:
 
@@ -49,6 +51,16 @@ Display and output options shared by the three plotting methods:
   output, while windows and saved figures use the size of the current monitor.
 - ``non_blocking``: open the window in a separate thread so the terminal stays
   interactive.
+
+Options of ``plot_scene`` only:
+
+- ``views`` also accepts a camera direction: 3 numbers ``(dx, dy, dz)``, the
+  direction from the objects toward the viewer in world axes (x right, y anterior,
+  z superior), or a dictionary ``{"direction": ..., "up": ..., "zoom": ...,
+  "title": ...}``. Named views and directions can be mixed in a list.
+- ``transparent_background``: the background of a saved PNG is transparent.
+- ``scale``: a saved image is rendered at ``window_size * scale`` pixels, with
+  text and lines in proportion.
 
 Views and Layouts:
 - ``list_available_view_names()``: List the view names that can be requested
@@ -164,6 +176,23 @@ Publication-ready figures::
         colorbar=True,
         colorbar_position="right",
         save_path="/path/to/publication_figure.png"
+    )
+
+Image slices and oblique views (a cutaway figure; see the ``volumetools`` module for
+the recipe)::
+
+    at, remove = (0, 10, 20), "LAS"
+    scene = vol.cutaway(at, remove) + [
+        vol.get_outline_surface(name).clip(at, remove) for name in vol.list_outlines()
+    ]
+    plotter.plot_scene(
+        scene,
+        views=["dorsal", {"direction": (-1, 1, 0.8), "title": "Into the notch"}],
+        colorbar=False,
+        save_path="/path/to/cutaway.png",
+        window_size=(1200, 600),
+        scale=2,
+        transparent_background=True,
     )
 
 Carpet plots::
