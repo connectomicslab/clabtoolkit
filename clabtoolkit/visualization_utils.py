@@ -27,6 +27,7 @@ from . import pointstools as cltpts
 # Use TYPE_CHECKING to avoid circular imports
 from . import surfacetools as cltsurf
 from . import tracttools as clttract
+from . import volumetools as cltvol
 
 
 ####################################################################################################
@@ -399,7 +400,8 @@ def prepare_list_obj_for_plotting(
     Parameters
     ----------
     obj2plot : Union[List[cltsurf.Surface], List[clttract.Tractogram]]
-        The list of objects to prepare for plotting. Can be a list of Surface or Tractogram instances.
+        The list of objects to prepare for plotting: Surface, Tractogram, PointsCloud or
+        ImageSlice instances.
 
     map_name : str
         Name of the data array to use for color mapping.
@@ -434,10 +436,17 @@ def prepare_list_obj_for_plotting(
     prepared_objects = []
     for obj in obj2plot:
         if not isinstance(
-            obj, (cltsurf.Surface, clttract.Tractogram, cltpts.PointsCloud)
+            obj,
+            (
+                cltsurf.Surface,
+                clttract.Tractogram,
+                cltpts.PointsCloud,
+                cltvol.ImageSlice,
+            ),
         ):
             raise TypeError(
-                "All objects in obj2plot must be Surface or Tractogram instances"
+                "All objects in obj2plot must be Surface, Tractogram, PointsCloud or "
+                "ImageSlice instances"
             )
 
         prepared_obj = prepare_obj_for_plotting(
@@ -472,7 +481,9 @@ def prepare_obj_for_plotting(
     Parameters
     ----------
     obj2plot : Union[cltsurf.Surface, clttract.Tractogram]
-        The object to prepare for plotting. Can be a Surface or Tractogram instance.
+        The object to prepare for plotting: a Surface, Tractogram, PointsCloud or
+        ImageSlice instance. An ImageSlice is not modified: a colored copy is returned
+        (its only map is "intensity", also called "default").
 
     map_name : str
         Name of the data array to use for color mapping.
@@ -641,10 +652,63 @@ def prepare_obj_for_plotting(
 
             obj2plot.point_data["rgba"] = rgba_colors
 
+    elif isinstance(obj2plot, cltvol.ImageSlice):
+        # Colors are added to a copy of the slice: the user's slice can be drawn again
+        # with other settings
+        obj2plot = _colored_image_slice(
+            obj2plot, map_name, colormap, vmin, vmax, range_min, range_max, range_color
+        )
+
     else:
-        raise TypeError("obj2plot must be a Surface or Tractogram instance")
+        raise TypeError(
+            "obj2plot must be a Surface, Tractogram, PointsCloud or ImageSlice instance"
+        )
 
     return obj2plot
+
+
+def _colored_image_slice(
+    image_slice,
+    map_name: str,
+    colormap: str,
+    vmin: float | None,
+    vmax: float | None,
+    range_min: float | None,
+    range_max: float | None,
+    range_color: tuple,
+):
+    """Copy of an ImageSlice whose mesh holds the colors of its intensities ("rgba")."""
+    if map_name not in ("default", "intensity"):
+        raise ValueError(
+            f"An ImageSlice has only the 'intensity' map, not {map_name!r}."
+        )
+    vmin = image_slice.clim[0] if vmin is None else vmin
+    vmax = image_slice.clim[1] if vmax is None else vmax
+
+    mesh = image_slice.mesh.copy()
+    values = np.nan_to_num(np.asarray(image_slice.intensity, dtype=float), nan=0.0)
+    if values.size:
+        rgb = cltcolor.values2colors(
+            values,
+            cmap=colormap,
+            output_format="rgb",
+            vmin=vmin,
+            vmax=vmax,
+            range_min=range_min,
+            range_max=range_max,
+            range_color=range_color,
+        )
+        mesh.point_data["rgba"] = np.asarray(rgb)
+
+    return cltvol.ImageSlice(
+        mesh=mesh,
+        axis=image_slice.axis,
+        at=image_slice.at,
+        bounds=image_slice.bounds,
+        outlines=image_slice.outlines,
+        clim=image_slice.clim,
+        name=image_slice.name,
+    )
 
 
 ################################################################################################
@@ -2491,6 +2555,24 @@ def get_data_from_object(obj, map_name):
 
 
 ##################################################################################################
+def _image_slice_config(image_slice) -> dict:
+    """Default plotting settings of an ImageSlice: its "intensity" map, also as "default"."""
+    clim = tuple(float(v) for v in image_slice.clim)
+    values = image_slice.intensity
+    v_range = (float(values.min()), float(values.max())) if values.size else clim
+    settings = {
+        "colormap": "gray",
+        "v_limits": clim,
+        "v_range": v_range,
+        "range_color": (128, 128, 128, 255),
+        "opacity": 1.0,
+        "colorbar": True,
+        "colorbar_title": "intensity",
+    }
+    return {"intensity": dict(settings), "default": dict(settings)}
+
+
+##################################################################################################
 def create_default_object_config(obj2plot):
     """
     Create default configuration for each object to plot.
@@ -2546,6 +2628,13 @@ def create_default_object_config(obj2plot):
         elif isinstance(sing_obj, cltpts.PointsCloud):
             all_maps = list(sing_obj.point_data.keys())
             map_data_pairs = [(name, sing_obj.point_data[name]) for name in all_maps]
+
+        elif isinstance(sing_obj, cltvol.ImageSlice):
+            # An image slice has one map, its intensities, shown in gray between the
+            # display limits of its volume. It is also its "default" map, the one drawn
+            # when the scene configuration does not name another.
+            obj_characts_list.append(_image_slice_config(sing_obj))
+            continue
 
         else:
             obj_characts_list.append(obj_characts)

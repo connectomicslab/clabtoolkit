@@ -302,7 +302,12 @@ class BrainPlotter:
     def _add_object_to_plotter(
         self,
         plotter: pv.Plotter,
-        obj: cltsurf.Surface | clttract.Tractogram | cltpts.PointsCloud,
+        obj: (
+            cltsurf.Surface
+            | clttract.Tractogram
+            | cltpts.PointsCloud
+            | cltvol.ImageSlice
+        ),
         use_opacity: bool = True,
         opacity: float = None,
     ) -> None:
@@ -317,7 +322,7 @@ class BrainPlotter:
         plotter : pv.Plotter
             Plotter instance. The target subplot must be selected beforehand.
 
-        obj : Surface, Tractogram or PointsCloud
+        obj : Surface, Tractogram, PointsCloud or ImageSlice
             Object to render. It must already contain its "rgba" colors.
 
         use_opacity : bool, default True
@@ -330,7 +335,7 @@ class BrainPlotter:
         Raises
         ------
         TypeError
-            If the object is not a Surface, Tractogram or PointsCloud.
+            If the object is not a Surface, Tractogram, PointsCloud or ImageSlice.
         """
 
         # Common appearance settings shared by all the object types
@@ -417,9 +422,42 @@ class BrainPlotter:
                 **mesh_kwargs,
             )
 
+        elif isinstance(obj, cltvol.ImageSlice):
+            if obj.is_empty:  # nothing left of the plane (e.g. outside the mask)
+                return
+            mesh = obj.mesh.copy()
+            mesh.point_data["rgba"] = self._prepare_rgba(
+                mesh.point_data["rgba"], use_opacity, opacity
+            )
+            # No lighting: the gray levels of an image must not change with the angle
+            plotter.add_mesh(
+                mesh, scalars="rgba", rgb=True, lighting=False, show_scalar_bar=False
+            )
+
+            # Outlines as tubes: the plane cuts them in half, so they show from either
+            # side of the slice, and their size (mm) follows the figure when printed
+            slices_conf = self.objs_conf.get("slices", {})
+            radius_scale = slices_conf.get("outline_radius_scale", 0.25)
+            n_sides = slices_conf.get("outline_tube_sides", 12)
+            for outline in obj.outlines.values():
+                lines = outline["mesh"]
+                if lines.n_points == 0:
+                    continue
+                tube = lines.tube(
+                    radius=outline["width"] * radius_scale, n_sides=n_sides
+                )
+                plotter.add_mesh(
+                    tube,
+                    color=outline["color"],
+                    opacity=1.0 if opacity is None or not use_opacity else opacity,
+                    smooth_shading=True,
+                    show_scalar_bar=False,
+                )
+
         else:
             raise TypeError(
-                f"Objects to plot must be Surface, Tractogram or PointsCloud instances, got {type(obj).__name__}."
+                "Objects to plot must be Surface, Tractogram, PointsCloud or ImageSlice "
+                f"instances, got {type(obj).__name__}."
             )
 
     ###############################################################################################
@@ -1252,7 +1290,11 @@ class BrainPlotter:
     def plot_scene(
         self,
         scene_objects: (
-            cltsurf.Surface | clttract.Tractogram | cltpts.PointsCloud | list
+            cltsurf.Surface
+            | clttract.Tractogram
+            | cltpts.PointsCloud
+            | cltvol.ImageSlice
+            | list
         ),
         scene_config: dict = None,
         views: str | list[str] = "dorsal",
@@ -1274,9 +1316,13 @@ class BrainPlotter:
 
         Parameters
         ----------
-        scene_objects : Surface, Tractogram, PointsCloud or List
+        scene_objects : Surface, Tractogram, PointsCloud, ImageSlice or List
             Object or list of objects composing the scene. All of them are rendered
-            on every requested view.
+            on every requested view. An :class:`~clabtoolkit.volumetools.ImageSlice`
+            (from :meth:`Volume.get_slice <clabtoolkit.volumetools.Volume.get_slice>` or
+            :meth:`Volume.cutaway <clabtoolkit.volumetools.Volume.cutaway>`) is drawn
+            in gray between the display limits of its volume, without lighting, with
+            its outlines as tubes; its map is ``"intensity"``.
 
         scene_config : Dict, optional
             Per-object plotting settings (map name, colormap, value limits, value

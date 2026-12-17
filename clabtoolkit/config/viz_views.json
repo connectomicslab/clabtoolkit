@@ -37,6 +37,9 @@
             },
             "points":{"spheres": true,
                         "spheres_radius": 10.0
+            },
+            "slices":{"outline_radius_scale": 0.25,
+                        "outline_tube_sides": 12
             }
     },
     "views_conf": {

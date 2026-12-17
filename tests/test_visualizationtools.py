@@ -17,7 +17,9 @@ import clabtoolkit.parcellationtools as cltparc
 import clabtoolkit.pointstools as cltpts
 import clabtoolkit.surfacetools as cltsurf
 import clabtoolkit.tracttools as clttract
+import clabtoolkit.visualization_utils as visutils
 import clabtoolkit.visualizationtools as cltvis
+import clabtoolkit.volumetools as cltvol
 
 ALL_LAYOUTS = [
     "8_views",
@@ -994,3 +996,109 @@ class TestSurfacePlot:
         assert config and full
         make_surface().plot(maps="A", config=full)
         assert fake_pyvista[0].meshes
+
+
+######################################################################################################
+# Image slices in plot_scene
+######################################################################################################
+def make_volume():
+    """Distance to the center (mm) on a 2 mm grid, a red outline sphere and a mask sphere."""
+    pv = pytest.importorskip("pyvista")
+    x, y, z = np.mgrid[:40, :40, :40]
+    data = 2.0 * np.sqrt((x - 20) ** 2 + (y - 20) ** 2 + (z - 20) ** 2)
+    affine = np.diag([2.0, 2.0, 2.0, 1.0])
+    affine[:3, 3] = -40
+    vol = cltvol.Volume(data, affine)
+    vol.add_outline(pv.Sphere(radius=20), name="s", color="red", width=2)
+    vol.set_mask(pv.Sphere(radius=30, theta_resolution=40, phi_resolution=40))
+    return vol
+
+
+@pytest.fixture
+def image_slice():
+    return make_volume().cutaway((0, 0, 0), "S")[0]
+
+
+class TestImageSliceInScenes:
+    def test_default_configuration_is_gray_between_the_display_limits(
+        self, image_slice
+    ):
+        config = visutils.create_final_object_config(
+            [image_slice, make_surface()], maps_config=None
+        )
+        assert config[0]["map_name"] == "default"
+        assert config[0]["colormap"] == "gray"
+        assert config[0]["v_limits"] == pytest.approx(image_slice.clim)
+
+    def test_configuration_by_map_name_and_by_index(self, image_slice):
+        config = visutils.create_final_object_config(
+            [image_slice],
+            maps_config={
+                "intensity": {"objects": [0], "colormap": "bone", "v_limits": (0, 50)}
+            },
+        )
+        assert config[0]["colormap"] == "bone"
+        assert config[0]["v_limits"] == (0, 50)
+        config = visutils.create_final_object_config(
+            [image_slice], maps_config={0: {"map_name": "intensity", "opacity": 0.5}}
+        )
+        assert config[0]["colormap"] == "gray" and config[0]["opacity"] == 0.5
+
+    def test_colors_are_added_to_a_copy(self, image_slice):
+        colored = visutils.prepare_obj_for_plotting(
+            image_slice, "default", "gray", vmin=0, vmax=40
+        )
+        assert colored is not image_slice
+        assert "rgba" not in image_slice.mesh.point_data
+        rgb = np.asarray(colored.mesh.point_data["rgba"], dtype=float)
+        assert np.allclose(rgb[:, 0], rgb[:, 1]) and np.allclose(rgb[:, 1], rgb[:, 2])
+        # gray levels follow the intensities
+        order = np.argsort(colored.intensity)
+        assert np.all(np.diff(rgb[order, 0]) >= 0)
+        assert rgb[order[0], 0] < rgb[order[-1], 0]
+
+    def test_unknown_map_of_a_slice(self, image_slice):
+        with pytest.raises(ValueError, match="only the 'intensity' map"):
+            visutils.prepare_obj_for_plotting(image_slice, "thickness", "gray")
+
+    def test_slice_and_its_outline_tubes(self, plotter, fake, image_slice):
+        colored = visutils.prepare_obj_for_plotting(image_slice, "default", "gray")
+        plotter._add_object_to_plotter(fake, colored, opacity=0.5)
+        (kind, args, kwargs), *tubes = fake.calls
+        assert kind == "mesh" and kwargs["lighting"] is False and kwargs["rgb"]
+        # colors are 0-255 integers: opacity 0.5 gives an alpha of 127
+        assert np.allclose(
+            np.asarray(args[0].point_data["rgba"])[:, 3], 0.5 * 255, atol=1
+        )
+        assert len(tubes) == 1  # one outline
+        tube_kwargs = tubes[0][2]
+        assert tube_kwargs["color"] == (1.0, 0.0, 0.0)
+        # tube radius: width x outline_radius_scale
+        tube = tubes[0][1][0]
+        rim = image_slice.outlines["s"]["mesh"]
+        assert tube.bounds[5] - tube.bounds[4] == pytest.approx(2 * 2 * 0.25, rel=0.05)
+        assert tube.n_points > rim.n_points
+
+    def test_empty_slice_draws_nothing(self, plotter, fake):
+        vol = make_volume()
+        vol.set_mask(pytest.importorskip("pyvista").Sphere(radius=5))
+        empty = vol.cutaway((0, 0, 30), "S")[0]
+        assert empty.is_empty
+        colored = visutils.prepare_obj_for_plotting(empty, "default", "gray")
+        plotter._add_object_to_plotter(fake, colored)
+        assert fake.calls == []
+
+    def test_configuration_without_a_slices_section(self, plotter, fake, image_slice):
+        plotter.objs_conf.pop("slices")
+        colored = visutils.prepare_obj_for_plotting(image_slice, "default", "gray")
+        plotter._add_object_to_plotter(fake, colored)
+        assert len(fake.calls) == 2
+
+    def test_plot_scene_with_slices_and_surfaces(self, plotter, fake_pyvista):
+        vol = make_volume()
+        faces = vol.cutaway((0, 0, 0), "LAS")
+        shell = vol.get_outline_surface("s").clip((0, 0, 0), "LAS")
+        plotter.plot_scene(faces + [shell], views="dorsal", window_size=(600, 600))
+        # 3 slices, 3 rims and the shell
+        assert len(fake_pyvista[0].meshes) == 7
+        assert all("rgba" not in face.mesh.point_data for face in faces)
