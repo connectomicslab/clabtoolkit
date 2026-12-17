@@ -563,6 +563,41 @@ class Volume:
             )
         return self._outlines[name]
 
+    def get_outline_surface(self, name: str) -> cltsurf.Surface:
+        """
+        The surface of an outline, as a :class:`~clabtoolkit.surfacetools.Surface`.
+
+        The surface is in the scanner space of the volume (converted from tkRAS when the
+        outline was added with ``space="tkras"``), so it lines up with the slices of the
+        volume, and it has the color of the outline. Meant for cutaway figures: clip it
+        with :meth:`Surface.clip <clabtoolkit.surfacetools.Surface.clip>` at the same
+        point as :meth:`cutaway`.
+
+        Parameters
+        ----------
+        name : str
+            Name of the outline.
+
+        Returns
+        -------
+        Surface
+            A copy: changing it does not change the outline.
+
+        Raises
+        ------
+        KeyError
+            If there is no outline with this name.
+
+        Examples
+        --------
+        >>> shell = vol.get_outline_surface("lh.pial").clip((0, 10, 20), "LAS")
+        """
+        settings = self.get_outline(name)
+        surface = cltsurf.Surface(name=name)
+        # load_from_mesh copies the mesh, so the outline is not modified
+        surface.load_from_mesh(settings["mesh"], color=settings["color"])
+        return surface
+
     def remove_outline(self, name: str | list[str]) -> Volume:
         """Remove one or several outlines by name."""
         names = [name] if isinstance(name, str) else list(name)
@@ -782,6 +817,78 @@ class Volume:
             clim=self.clim,
             name=f"{self.name} {visutils.ORTHO_VIEW_NAMES[axis].lower()} {at:g} mm",
         )
+
+    def cutaway(
+        self,
+        at: tuple[float, float, float] | np.ndarray,
+        remove: str,
+        mask: bool = True,
+        outlines: bool | list[str] = True,
+    ) -> list[ImageSlice]:
+        """
+        Slices lining the faces of a cut, for cutaway figures.
+
+        A part of the head is cut away beyond the point ``at`` (see
+        :meth:`Surface.clip <clabtoolkit.surfacetools.Surface.clip>`, which cuts the
+        surfaces the same way): the image is shown on each face of the cut. There is one
+        face per letter of ``remove``, on the plane through ``at`` normal to that axis,
+        limited to the part bordering the removed region: a whole slice for one letter
+        (``"S"``: the top is removed, the axial slice shows), half slices for two
+        (``"AS"``), quarter slices for three (``"LAS"``: an octant is removed, three
+        quarter slices form the faces of the notch).
+
+        Parameters
+        ----------
+        at : tuple of 3 floats or np.ndarray
+            Point (mm, world coordinates) through which the cutting planes pass. It must
+            lie in the image along the axes named in ``remove``.
+        remove : str
+            One to three letters among R/L (x), A/P (y) and S/I (z), case-insensitive,
+            at most one per axis: each removes the side of its plane in that direction.
+        mask : bool, default True
+            Apply the mask of the volume, when it has one.
+        outlines : bool or list of str, default True
+            Intersect the outlines of the volume with the faces: all of them (True),
+            none (False), or the ones named.
+
+        Returns
+        -------
+        list of ImageSlice
+            One slice per letter, in the order of the letters. A slice left empty by
+            the mask is kept (its ``is_empty`` is True).
+
+        Raises
+        ------
+        ValueError
+            If ``remove`` is not valid, ``at`` does not have 3 values, or ``at`` lies
+            outside the image along a cut axis.
+
+        Examples
+        --------
+        >>> at, remove = (0, 10, 20), "LAS"
+        >>> faces = vol.cutaway(at, remove)              # 3 quarter slices
+        >>> shells = [vol.get_outline_surface(n).clip(at, remove)
+        ...           for n in vol.list_outlines()]      # the surfaces, cut the same way
+        """
+        at = np.asarray(at, dtype=float).ravel()
+        if at.size != 3:
+            raise ValueError("at must be a point with 3 coordinates (x, y, z) in mm.")
+        sides = cltsurf.parse_remove(remove)
+        bounds = self.bounds
+        for axis in sides:
+            lo, hi = bounds[2 * axis], bounds[2 * axis + 1]
+            if not lo <= at[axis] <= hi:
+                raise ValueError(
+                    f"at[{axis}] = {at[axis]:g} mm is outside the image along "
+                    f"{'xyz'[axis]} ({lo:g} to {hi:g} mm): the cut would not cross it."
+                )
+
+        # The same box as Surface.clip, so the faces and the cut surfaces meet exactly
+        box = cltsurf.cut_box(at, remove, bounds)
+        return [
+            self.get_slice(axis, at[axis], region=box, mask=mask, outlines=outlines)
+            for axis in sides
+        ]
 
     def _apply_mask(self, plane: pv.PolyData) -> pv.PolyData:
         """Keep the part of a plane inside the mask."""

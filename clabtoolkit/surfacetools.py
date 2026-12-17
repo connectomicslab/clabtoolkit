@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pyvista as pv
 from scipy.sparse import csr_matrix
+from scipy.spatial import cKDTree
 
 from . import colorstools as cltcol
 
@@ -5337,6 +5338,188 @@ class Surface:
         )
 
         return None if inplace else target
+
+    ###############################################################################################
+    def clip(
+        self,
+        at: tuple[float, float, float] | np.ndarray,
+        remove: str,
+        inplace: bool = False,
+    ) -> "Surface | None":
+        """
+        Cut away the part of the surface lying beyond a point, along one to three axes.
+
+        The removed part is given by letters, relative to ``at``: ``"S"`` removes
+        everything above ``at`` (z > at[2]), ``"LAS"`` removes the corner that is at
+        the same time left of, anterior to and above ``at`` (an octant), ``"AS"`` the
+        anterior-superior wedge. Used for cutaway figures, with the slices of
+        :meth:`Volume.cutaway <clabtoolkit.volumetools.Volume.cutaway>`.
+
+        Parameters
+        ----------
+        at : tuple of 3 floats or np.ndarray
+            Point (mm) through which the cutting planes pass, in the space of the
+            surface. Only its coordinates along the axes named in ``remove`` are used.
+        remove : str
+            One to three letters among R/L (x), A/P (y) and S/I (z), case-insensitive,
+            at most one per axis. Each letter removes the side of its plane in that
+            direction: R the side where x > at[0], L where x < at[0], and so on.
+        inplace : bool, default False
+            If False, leave this surface unchanged and return a cut copy. If True, cut
+            this surface and return None.
+
+        Returns
+        -------
+        Surface or None
+            The cut copy if ``inplace=False``, otherwise None. Its maps and color tables
+            are kept. It is an open surface (the cut is not capped).
+
+        Raises
+        ------
+        ValueError
+            If ``remove`` is not valid or ``at`` does not have 3 values.
+
+        Examples
+        --------
+        >>> top_removed = surf.clip(at=(0, 0, 20), remove="S")
+        >>> notched = surf.clip(at=(0, 10, 20), remove="LAS")   # surf unchanged
+        """
+        mesh = self.mesh
+        box = cut_box(at, remove, mesh.bounds)
+
+        target = self if inplace else copy.deepcopy(self)
+        # invert=True keeps what lies outside the box
+        clipped = mesh.clip_box(box, invert=True).extract_surface(algorithm=None)
+        clipped.point_data.pop("vtkOriginalPointIds", None)
+
+        # The clip interpolates the maps on the new vertices along the cut: right for
+        # continuous maps, wrong for labels (between labels 1 and 9 it invents 2 or 8).
+        # Integer maps take the value of the nearest original vertex instead.
+        int_maps = [
+            name
+            for name in clipped.point_data.keys()
+            if name in mesh.point_data.keys()
+            and np.asarray(mesh.point_data[name]).dtype.kind in "iub"
+        ]
+        if int_maps and clipped.n_points:
+            _, nearest = cKDTree(mesh.points).query(clipped.points)
+            for name in int_maps:
+                clipped.point_data[name] = np.asarray(mesh.point_data[name])[nearest]
+
+        target.mesh = clipped
+        return None if inplace else target
+
+
+#################################################################################################
+# Letters of the removed part of a cut: axis and side (+1: beyond ``at``, -1: before it)
+_CUT_LETTERS = {
+    "R": (0, 1),
+    "L": (0, -1),
+    "A": (1, 1),
+    "P": (1, -1),
+    "S": (2, 1),
+    "I": (2, -1),
+}
+
+
+def parse_remove(remove: str) -> dict[int, int]:
+    """
+    Read the letters naming the part removed by a cut.
+
+    Parameters
+    ----------
+    remove : str
+        One to three letters among R/L (x), A/P (y) and S/I (z), case-insensitive,
+        at most one per axis, e.g. ``"S"``, ``"AS"`` or ``"LAS"``.
+
+    Returns
+    -------
+    dict
+        ``{axis: side}``: for each cut axis (0 = x, 1 = y, 2 = z), +1 when the side
+        where the coordinate is greater than the cut is removed (R, A, S), -1 otherwise.
+
+    Raises
+    ------
+    ValueError
+        If ``remove`` is empty, has an unknown letter, or two letters on one axis.
+
+    Examples
+    --------
+    >>> parse_remove("LAS")
+    {0: -1, 1: 1, 2: 1}
+    """
+    if not isinstance(remove, str) or not remove.strip():
+        raise ValueError(
+            "remove must be 1 to 3 letters among R/L, A/P and S/I, e.g. 'S' or 'LAS'."
+        )
+    sides: dict[int, int] = {}
+    for letter in remove.strip().upper():
+        if letter not in _CUT_LETTERS:
+            raise ValueError(
+                f"Unknown letter {letter!r} in remove={remove!r}: use R/L, A/P and S/I."
+            )
+        axis, side = _CUT_LETTERS[letter]
+        if axis in sides:
+            raise ValueError(
+                f"remove={remove!r} has two letters on the same axis: give at most one "
+                "of R/L, one of A/P and one of S/I."
+            )
+        sides[axis] = side
+    return sides
+
+
+def cut_box(
+    at: tuple[float, float, float] | np.ndarray,
+    remove: str,
+    bounds: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    """
+    Box of the part removed by a cut, as ``(xmin, xmax, ymin, ymax, zmin, zmax)``.
+
+    Along each axis named in ``remove``, the box goes from ``at`` to the edge of
+    ``bounds`` on the removed side; along the other axes it covers ``bounds``. The box
+    is padded by a margin beyond ``bounds`` so that nothing at the edge is kept by
+    rounding. One letter gives a half space, two a wedge, three an octant.
+
+    Parameters
+    ----------
+    at : tuple of 3 floats or np.ndarray
+        Point (mm) through which the cutting planes pass.
+    remove : str
+        Letters of the removed part (see :func:`parse_remove`).
+    bounds : tuple of 6 floats
+        ``(xmin, xmax, ymin, ymax, zmin, zmax)`` of the object being cut.
+
+    Returns
+    -------
+    tuple of 6 floats
+        The removed box.
+
+    Examples
+    --------
+    >>> cut_box((0, 10, 20), "S", (-50, 50, -60, 60, -40, 70))
+    (-51.2, 51.2, -61.2, 61.2, 20.0, 71.2)
+    """
+    at = np.asarray(at, dtype=float).ravel()
+    if at.size != 3:
+        raise ValueError("at must be a point with 3 coordinates (x, y, z) in mm.")
+    sides = parse_remove(remove)
+    lo = np.asarray(bounds[0::2], dtype=float)
+    hi = np.asarray(bounds[1::2], dtype=float)
+    margin = max(float((hi - lo).max()) * 0.01, 1.0)
+    box_lo, box_hi = lo - margin, hi + margin
+    for axis, side in sides.items():
+        # a cut beyond the object gives an empty box (nothing removed) or the whole
+        # object, never an inverted box
+        cut = min(max(at[axis], box_lo[axis]), box_hi[axis])
+        if side > 0:
+            box_lo[axis] = cut
+        else:
+            box_hi[axis] = cut
+    return tuple(
+        float(v)
+        for v in (box_lo[0], box_hi[0], box_lo[1], box_hi[1], box_lo[2], box_hi[2])
+    )
 
 
 #################################################################################################

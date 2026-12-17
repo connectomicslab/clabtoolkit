@@ -12,7 +12,13 @@ import pytest
 import pyvista as pv
 
 import clabtoolkit.freesurfertools as cltfree
-from clabtoolkit.surfacetools import Surface, create_surface_colortable, merge_surfaces
+from clabtoolkit.surfacetools import (
+    Surface,
+    create_surface_colortable,
+    cut_box,
+    merge_surfaces,
+    parse_remove,
+)
 
 # Sphere simulated by pyvista: 842 vertices, 1680 faces and 2520 edges
 N_VERTS, N_FACES, N_EDGES = 842, 1680, 2520
@@ -1748,3 +1754,97 @@ class TestCreateSurfaceColortable:
             create_surface_colortable(["red", "green"], struct_names=["a"])
         with pytest.raises(ValueError, match="Length of struct_names"):
             create_surface_colortable("red", struct_names=["a", "b"])
+
+
+####################################################################################################
+# Cuts
+####################################################################################################
+class TestCuts:
+    @pytest.mark.parametrize(
+        "remove,expected",
+        [
+            ("S", {2: 1}),
+            ("i", {2: -1}),
+            ("AS", {1: 1, 2: 1}),
+            ("las", {0: -1, 1: 1, 2: 1}),
+            ("PRI", {1: -1, 0: 1, 2: -1}),
+        ],
+    )
+    def test_parse_remove(self, remove, expected):
+        assert parse_remove(remove) == expected
+
+    @pytest.mark.parametrize("remove", ["", "  ", "X", "LR", "SAI", "LASL", None])
+    def test_parse_remove_rejects(self, remove):
+        with pytest.raises(ValueError):
+            parse_remove(remove)
+
+    def test_cut_box(self):
+        bounds = (-50, 50, -60, 60, -40, 70)
+        m = 1.2  # 1 % of the largest extent
+        assert cut_box((0, 10, 20), "S", bounds) == pytest.approx(
+            (-50 - m, 50 + m, -60 - m, 60 + m, 20, 70 + m)
+        )
+        assert cut_box((0, 10, 20), "AS", bounds) == pytest.approx(
+            (-50 - m, 50 + m, 10, 60 + m, 20, 70 + m)
+        )
+        assert cut_box((0, 10, 20), "LAS", bounds) == pytest.approx(
+            (-50 - m, 0, 10, 60 + m, 20, 70 + m)
+        )
+        # a cut beyond the object: empty box, never inverted
+        box = cut_box((0, 0, 500), "S", bounds)
+        assert box[4] == box[5]
+        with pytest.raises(ValueError, match="3 coordinates"):
+            cut_box((0, 0), "S", bounds)
+
+    @pytest.mark.parametrize("remove", ["S", "I", "AS", "LAS", "RPI"])
+    def test_clip_removes_the_named_part(self, sphere, remove):
+        from scipy.spatial import cKDTree
+
+        at = np.array([0.1, -0.15, 0.2])  # inside the sphere (radius 0.5)
+        sides = parse_remove(remove)
+        cut = sphere.clip(at, remove)
+        pts = cut.mesh.points
+        # nothing left strictly inside the removed part
+        inside = np.all(
+            [(pts[:, a] - at[a]) * s > 1e-6 for a, s in sides.items()], axis=0
+        )
+        assert not inside.any()
+        # every original vertex outside the removed part is kept
+        orig = sphere.mesh.points
+        outside = ~np.all(
+            [(orig[:, a] - at[a]) * s > 0 for a, s in sides.items()], axis=0
+        )
+        dist, _ = cKDTree(pts).query(orig[outside])
+        assert outside.sum() < len(orig) and dist.max() < 1e-6
+        assert isinstance(cut.mesh, pv.PolyData)
+
+    def test_clip_returns_a_copy_with_its_maps(self, sphere):
+        n = sphere.mesh.n_points
+        maps = set(sphere.mesh.point_data.keys())
+        cut = sphere.clip((0, 0, 0), "LAS")
+        assert sphere.mesh.n_points == n
+        assert cut is not sphere and cut.mesh.n_points < n
+        assert set(cut.mesh.point_data.keys()) == maps
+        assert "vtkOriginalPointIds" not in cut.mesh.point_data
+
+    def test_clip_inplace(self, sphere):
+        n = sphere.mesh.n_points
+        assert sphere.clip((0, 0, 0), "S", inplace=True) is None
+        assert sphere.mesh.n_points < n
+
+    def test_clip_keeps_labels_and_interpolates_continuous_maps(self, bare):
+        rng = np.random.default_rng(0)
+        bare.mesh.point_data["labels"] = rng.choice([1, 9], bare.mesh.n_points).astype(
+            np.int32
+        )
+        bare.mesh.point_data["height"] = bare.mesh.points[:, 2].astype(float)
+        cut = bare.clip((0, 0, 0.3), "S")
+        assert set(np.unique(cut.mesh.point_data["labels"])) <= {1, 9}
+        np.testing.assert_allclose(
+            cut.mesh.point_data["height"], cut.mesh.points[:, 2], atol=1e-5
+        )
+
+    def test_clip_beyond_the_surface(self, bare):
+        n = bare.mesh.n_points
+        assert bare.clip((0, 0, 1e4), "S").mesh.n_points == n
+        assert bare.clip((0, 0, -1e4), "S").mesh.n_points == 0

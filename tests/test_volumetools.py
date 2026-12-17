@@ -323,3 +323,83 @@ def test_freesurfer_surface_with_zero_cras_does_not_warn(ball, tmp_path):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         Volume(*ball).add_outline(path)
+
+
+# --------------------------------------------------------------------------- cutaway
+@pytest.mark.parametrize(
+    "remove,axes", [("S", [2]), ("AS", [1, 2]), ("LAS", [0, 1, 2]), ("ipr", [2, 1, 0])]
+)
+def test_cutaway_faces(ball, remove, axes):
+    from clabtoolkit.surfacetools import parse_remove
+
+    vol = Volume(*ball)
+    at = np.array([4.0, -6.0, 10.0])
+    sides = parse_remove(remove)
+    faces = vol.cutaway(at, remove)
+    assert [face.axis for face in faces] == axes
+    for face in faces:
+        assert isinstance(face, ImageSlice) and not face.is_empty
+        pts = face.mesh.points
+        np.testing.assert_allclose(pts[:, face.axis], at[face.axis])
+        # along the other cut axes, the face borders the removed part
+        for axis, side in sides.items():
+            if axis != face.axis:
+                assert np.all((pts[:, axis] - at[axis]) * side >= -1e-6)
+        np.testing.assert_allclose(face.intensity, vol.sample(pts), rtol=1e-5)
+
+
+def test_cutaway_of_an_octant_with_mask_and_outline(ball):
+    vol = Volume(*ball).set_mask(sphere(40)).add_outline(sphere(30, 200), name="s")
+    faces = vol.cutaway((0, 0, 0), "LAS")
+    signs = np.array([-1, 1, 1])
+    for face in faces:
+        assert np.linalg.norm(face.mesh.points, axis=1).max() <= 40.5
+        rim = face.outlines["s"]["mesh"].points
+        np.testing.assert_allclose(np.linalg.norm(rim, axis=1), 30, rtol=5e-3)
+        others = [a for a in range(3) if a != face.axis]
+        assert np.all(rim[:, others] * signs[others] >= -1e-6)  # a quarter circle
+
+    bare = vol.cutaway((0, 0, 0), "LAS", mask=False, outlines=False)
+    assert all(face.outlines == {} for face in bare)
+    assert np.linalg.norm(bare[0].mesh.points, axis=1).max() > 40.5
+
+
+def test_cutaway_faces_meet_the_clipped_surfaces(ball):
+    vol = Volume(*ball).add_outline(sphere(30, 200), name="s")
+    h = 10.0
+    (face,) = vol.cutaway((0, 0, h), "S")
+    shell = vol.get_outline_surface("s").clip((0, 0, h), "S")
+    pts = shell.mesh.points
+    assert pts[:, 2].max() == pytest.approx(h)
+    edge = pts[np.isclose(pts[:, 2], h)]
+    rim = face.outlines["s"]["mesh"].points
+    r = np.sqrt(30**2 - h**2)
+    np.testing.assert_allclose(np.linalg.norm(edge[:, :2], axis=1), r, rtol=5e-3)
+    np.testing.assert_allclose(np.linalg.norm(rim[:, :2], axis=1), r, rtol=5e-3)
+
+
+def test_cutaway_errors(ball):
+    vol = Volume(*ball)
+    with pytest.raises(ValueError, match="outside the image along z"):
+        vol.cutaway((0, 0, 500), "S")
+    vol.cutaway((500, 0, 0), "S")  # x is not cut: no error
+    with pytest.raises(ValueError, match="3 coordinates"):
+        vol.cutaway((0, 0), "S")
+    with pytest.raises(ValueError, match="same axis"):
+        vol.cutaway((0, 0, 0), "LR")
+
+
+def test_get_outline_surface(ball):
+    vol = Volume(*ball).add_outline(sphere(30), name="s", color="red")
+    surf = vol.get_outline_surface("s")
+    assert isinstance(surf, Surface) and surf.name == "s"
+    outline = vol.get_outline("s")["mesh"]
+    np.testing.assert_allclose(surf.mesh.points, outline.points)
+    np.testing.assert_allclose(
+        surf.colortables["default"]["color_table"][0, :3], (1, 0, 0)
+    )
+    surf.mesh.points += 5  # the outline is a separate copy
+    np.testing.assert_allclose(vol.get_outline("s")["mesh"].points, outline.points)
+    assert np.abs(outline.points).max() < 31
+    with pytest.raises(KeyError):
+        vol.get_outline_surface("missing")
