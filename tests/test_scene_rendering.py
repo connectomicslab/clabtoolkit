@@ -63,3 +63,42 @@ def test_cutaway_scene_is_rendered(volume, tmp_path):
     ]
     img = _render(scene, tmp_path / "cutaway.png", views="lateral")
     assert img[..., :3].std() > 10  # not blank
+
+
+def test_direction_camera():
+    pl = pv.Plotter(off_screen=True, window_size=(300, 300))
+    pl.add_mesh(pv.Sphere(radius=10, center=(5, -3, 2)))
+    (settings,) = BrainPlotter._parse_scene_views((-1, 1, 0.8))[1]
+    BrainPlotter._set_direction_camera(pl, settings)
+    position, focal, up = (np.asarray(v) for v in pl.camera_position)
+    np.testing.assert_allclose(focal, (5, -3, 2), atol=1e-3)
+    view = (position - focal) / np.linalg.norm(position - focal)
+    np.testing.assert_allclose(view, settings["direction"], atol=1e-6)
+    np.testing.assert_allclose(up, (0, 0, 1))  # the default up: superior
+    pl.close()
+
+
+def _gray_fraction(img):
+    rgb = img[..., :3].astype(int)
+    gray = (
+        (np.abs(rgb[..., 0] - rgb[..., 1]) < 3)
+        & (np.abs(rgb[..., 1] - rgb[..., 2]) < 3)
+        & (rgb[..., 0] > 20)
+        & (rgb[..., 0] < 235)
+    )
+    return gray.mean()
+
+
+def test_direction_views_look_into_the_notch(volume, tmp_path):
+    # The notch of a "LAS" cutaway faces the left-anterior-superior side: from there the
+    # gray slices show; from the opposite side only the red shell does. The slices are
+    # masked to the shell, so they do not stick out of it.
+    volume.set_mask(pv.Sphere(radius=19.5, theta_resolution=60, phi_resolution=60))
+    at, remove = (0, 0, 0), "LAS"
+    scene = volume.cutaway(at, remove) + [
+        volume.get_outline_surface("s").clip(at, remove)
+    ]
+    into = _render(scene, tmp_path / "into.png", views=(-1, 1, 0.8))
+    behind = _render(scene, tmp_path / "behind.png", views=(1, -1, -0.8))
+    assert _gray_fraction(into) > 0.05
+    assert _gray_fraction(behind) < 0.01

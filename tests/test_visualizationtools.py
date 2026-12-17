@@ -1102,3 +1102,82 @@ class TestImageSliceInScenes:
         # 3 slices, 3 rims and the shell
         assert len(fake_pyvista[0].meshes) == 7
         assert all("rgba" not in face.mesh.point_data for face in faces)
+
+
+######################################################################################################
+# Views given as a direction in plot_scene
+######################################################################################################
+class TestDirectionViews:
+    parse = staticmethod(cltvis.BrainPlotter._parse_scene_views)
+
+    def test_names_are_unchanged(self):
+        assert self.parse("dorsal") == (["dorsal"], [])
+        assert self.parse(["lateral", "medial"]) == (["lateral", "medial"], [])
+        assert self.parse("8_views") == (["8_views"], [])
+
+    @pytest.mark.parametrize(
+        "views", [(-1, 1, 0.8), [-1, 1, 0.8], np.array([-1, 1, 0.8])]
+    )
+    def test_a_direction(self, views):
+        names, directions = self.parse(views)
+        assert names == [] and len(directions) == 1
+        d = directions[0]
+        np.testing.assert_allclose(
+            d["direction"], np.array([-1, 1, 0.8]) / np.sqrt(2.64)
+        )
+        np.testing.assert_allclose(d["up"], (0, 0, 1))
+        assert d["zoom"] == 1.0 and d["title"] == ""
+
+    def test_view_from_above_has_anterior_up(self):
+        (d,) = self.parse((0, 0, 1))[1]
+        np.testing.assert_allclose(d["up"], (0, 1, 0))
+
+    def test_a_dict(self):
+        (d,) = self.parse(
+            {"direction": (1, 0, 0), "up": (0, 0, 2), "zoom": 1.5, "title": "Right"}
+        )[1]
+        np.testing.assert_allclose(d["direction"], (1, 0, 0))
+        np.testing.assert_allclose(d["up"], (0, 0, 1))
+        assert d["zoom"] == 1.5 and d["title"] == "Right"
+
+    def test_a_mixed_list(self):
+        names, directions = self.parse(["lateral", (1, 0, 0), {"direction": (0, 1, 0)}])
+        assert names == ["lateral"]
+        np.testing.assert_allclose(directions[0]["direction"], (1, 0, 0))
+        np.testing.assert_allclose(directions[1]["direction"], (0, 1, 0))
+
+    @pytest.mark.parametrize(
+        "views,match",
+        [
+            ([(1, 0)], "Invalid view"),
+            ((0, 0, 0), "cannot be zero"),
+            ({"direction": (0, 0, 1), "up": (0, 0, -3)}, "parallel"),
+            ({"direction": (1, 0, 0), "angle": 3}, "Unknown keys"),
+            ({"up": (0, 0, 1)}, "needs a 'direction'"),
+            ({"direction": (1, 0, 0), "zoom": 0}, "positive"),
+            ({"direction": (1, 0, np.nan)}, "3 numbers"),
+            (5, "views must be"),
+        ],
+    )
+    def test_invalid_views(self, views, match):
+        with pytest.raises(ValueError, match=match):
+            self.parse(views)
+
+    def test_plot_scene_with_a_name_and_a_direction(
+        self, plotter, fake_pyvista, monkeypatch
+    ):
+        cameras = []
+        monkeypatch.setattr(
+            cltvis.BrainPlotter,
+            "_set_direction_camera",
+            staticmethod(lambda pl, settings: cameras.append(settings)),
+        )
+        plotter.plot_scene(
+            make_surface(),
+            views=["dorsal", {"direction": (-1, 1, 0.8), "title": "Notch"}],
+            colorbar=False,
+            window_size=(600, 300),
+        )
+        assert list(fake_pyvista[0].shape) == [1, 2]
+        assert len(fake_pyvista[0].meshes) == 2  # the surface, in each subplot
+        assert len(cameras) == 1 and cameras[0]["title"] == "Notch"
