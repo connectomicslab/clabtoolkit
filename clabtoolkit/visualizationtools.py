@@ -23,6 +23,7 @@ import nibabel as nib
 # Third-party imports
 import numpy as np
 import pyvista as pv
+import vtk
 from matplotlib.colors import Normalize, TwoSlopeNorm
 from matplotlib.transforms import blended_transform_factory
 from nibabel.processing import resample_from_to
@@ -38,6 +39,7 @@ from . import pointstools as cltpts
 from . import surfacetools as cltsurf
 from . import tracttools as clttract
 from . import visualization_utils as visutils
+from . import volumetools as cltvol
 
 
 ####################################################################################################
@@ -1935,13 +1937,15 @@ class OrthoViewer:
     - Mouse wheel in a 2D view: step through the slices of that view.
     - Right drag / wheel in the 3D view: standard PyVista camera interaction.
     - Key ``l``: toggle the parcellation overlay. Key ``h``: toggle the crosshair.
+    - Key ``o``: toggle the outlines of the surfaces.
 
     Parameters
     ----------
-    image : str, Path, nibabel image or np.ndarray, optional
+    image : str, Path, nibabel image, np.ndarray or Volume, optional
         Intensity volume (3D; only the first volume of a 4D image is used). It is
         shown in gray levels. If it is a Parcellation object, or if it is the only
-        volume and a ``color_table`` is given, it is taken as the parcellation.
+        volume and a ``color_table`` is given, it is taken as the parcellation. A
+        :class:`~clabtoolkit.volumetools.Volume` brings its outlines with it.
     parcellation : str, Path, nibabel image, np.ndarray or Parcellation, optional
         Label volume, shown with the colors of its color table. At least one of
         ``image`` and ``parcellation`` is required.
@@ -1980,6 +1984,25 @@ class OrthoViewer:
         even when running inside Jupyter; ``True`` embeds it in the notebook (needs the
         PyVista trame backend, and mouse picking is not available there). Default None:
         PyVista decides (inline in Jupyter, a window elsewhere).
+    surfaces : Surface, str, Path, pv.PolyData, tuple, list or dict, optional
+        Surfaces drawn as outlines: their intersection with the slice of each 2D view
+        (and with the planes of the 3D view), updated when the cursor moves. One surface,
+        a list of them, or a dictionary ``{name: surface}``. Each surface is a
+        :class:`~clabtoolkit.surfacetools.Surface`, a surface file, a PyVista mesh or a
+        ``(vertices, faces)`` pair. Colors are chosen automatically; for other colors or
+        line widths, add the outlines to a :class:`~clabtoolkit.volumetools.Volume` with
+        :meth:`~clabtoolkit.volumetools.Volume.add_outline` and give it as ``image``.
+    surface_space : {"scanner", "tkras"}, default "scanner"
+        Space of ``surfaces``. FreeSurfer surfaces (pial, white, BEM ``*.surf``) are in
+        tkRAS space: use ``"tkras"``. The shift to the scanner space of the image
+        is taken from ``surface_cras``, else from the image when it is a FreeSurfer
+        image (.mgz/.mgh), else from the header of the surface files.
+    surface_cras : str, Path or array, optional
+        A ``talairach.lta`` file, the 3 c_ras values or a 4x4 matrix, for
+        ``surface_space="tkras"`` (see :meth:`Surface.apply_cras`). Needed only when
+        neither the image nor the surface files record the c_ras.
+    surfaces_3d : bool, default False
+        Also draw the whole surfaces, semi-transparent, in the 3D view.
 
     Examples
     --------
@@ -1988,6 +2011,10 @@ class OrthoViewer:
     >>> viewer.set_cursor((10.0, -20.0, 15.0))
     >>> viewer.screenshot("ortho.png")
     >>> viewer.close()
+    >>>
+    >>> # Quality check of FreeSurfer surfaces on the T1 image
+    >>> OrthoViewer("mri/T1.mgz", surfaces=["surf/lh.pial", "surf/lh.white"],
+    ...             surface_space="tkras").show()
     """
 
     def __init__(
@@ -2016,9 +2043,19 @@ class OrthoViewer:
         title: str | None = None,
         off_screen: bool = False,
         notebook: bool | None = False,
+        surfaces: Any = None,
+        surface_space: str = "scanner",
+        surface_cras: Any = None,
+        surfaces_3d: bool = False,
     ):
         if image is None and parcellation is None:
             raise ValueError("Provide at least one of 'image' or 'parcellation'.")
+
+        # A Volume brings its outlines; work on a copy so the user's object is unchanged
+        volume = None
+        if isinstance(image, cltvol.Volume):
+            volume = image.copy()
+            image = nib.Nifti1Image(volume.data, volume.affine)
 
         # A parcellation given as the image: a Parcellation object, or a volume that
         # comes with a color table
@@ -2050,6 +2087,10 @@ class OrthoViewer:
         )
         self._prepare_geometry()
         self._prepare_color_lookup()
+        self._prepare_outlines(
+            volume, image, image_affine, surfaces, surface_space, surface_cras
+        )
+        self._surfaces_3d = bool(surfaces_3d)
 
         self.view3d = bool(view3d)
         if window_size is None:
@@ -2169,7 +2210,8 @@ class OrthoViewer:
         """Spacing and position of the voxel centers in world space."""
         lin = self._affine[:3, :3]
         off_diag = np.abs(lin - np.diag(np.diag(lin))).max()
-        if off_diag > 1e-3 * max(np.abs(np.diag(lin)).max(), 1e-12):
+        self._oblique = bool(off_diag > 1e-3 * max(np.abs(np.diag(lin)).max(), 1e-12))
+        if self._oblique:
             warnings.warn(
                 "The volume has an oblique orientation: it is displayed along its voxel axes.",
                 stacklevel=3,
@@ -2190,6 +2232,47 @@ class OrthoViewer:
         self._row_vol, self._rgba_table, self._label_names = (
             visutils.ortho_color_lookup(self._parc, self._table, self.background_label)
         )
+
+    ################################################################################################
+    def _prepare_outlines(
+        self, volume, image, image_affine, surfaces, surface_space, surface_cras
+    ) -> None:
+        """Collect the outlines: those of a Volume given as image, plus ``surfaces``."""
+        self._outlines: dict[str, dict[str, Any]] = {}
+        self._show_outlines = True
+        if volume is None and surfaces is None:
+            return
+
+        if volume is None:
+            # The volume checks the space of the surfaces (and knows the c_ras of
+            # FreeSurfer images); the parcellation stands in when there is no image
+            volume = (
+                cltvol.Volume(image, affine=image_affine)
+                if image is not None
+                else cltvol.Volume(self._parc.astype(np.float32), self._affine)
+            )
+
+        if surfaces is not None:
+            if isinstance(surfaces, dict):
+                items = list(surfaces.items())
+            elif isinstance(surfaces, list):
+                items = [(None, surf) for surf in surfaces]
+            else:
+                items = [(None, surfaces)]
+            for name, surf in items:
+                volume.add_outline(
+                    surf, name=name, space=surface_space, cras=surface_cras
+                )
+
+        self._outlines = {
+            name: volume.get_outline(name) for name in volume.list_outlines()
+        }
+        if self._outlines and self._oblique:
+            warnings.warn(
+                "The outlines may not match the oblique image, which is displayed along "
+                "its voxel axes.",
+                stacklevel=3,
+            )
 
     ################################################################################################
     # Scene
@@ -2240,6 +2323,7 @@ class OrthoViewer:
         self._cross_actors: list = []
         self._view_texts: dict[int, Any] = {}
         self._renderers: dict[int, Any] = {}
+        self._prepare_outline_cutters()
 
         for axis in (0, 1, 2):
             if self._img is not None:
@@ -2287,6 +2371,8 @@ class OrthoViewer:
                 show_scalar_bar=False,
             )
             self._cross_actors.append(actor)
+            for name in self._outlines:
+                self._add_outline_actor(name, self._outline_polys[(name, axis)])
 
             side = self._camera_side(axis)
             center = np.array(
@@ -2323,8 +2409,10 @@ class OrthoViewer:
             self._info_text = visutils.ortho_make_text(
                 self._renderers[2], "", 0.02, 0.02, "left", "bottom", 11
             )
+            self._add_outline_legend(self._renderers[2])
             pl.add_key_event("l", self.toggle_labels)
             pl.add_key_event("h", self.toggle_crosshair)
+            pl.add_key_event("o", self.toggle_outlines)
             return
 
         pl.subplot(1, 1)
@@ -2338,8 +2426,20 @@ class OrthoViewer:
             opacity=0.5,
             lighting=False,
         )
+        for name, settings in self._outlines.items():
+            for axis in (0, 1, 2):
+                self._add_outline_actor(name, self._outline_polys_3d[(name, axis)])
+            if self._surfaces_3d:
+                pl.add_mesh(
+                    settings["mesh"],
+                    color=settings["color"],
+                    opacity=0.35,
+                    smooth_shading=True,
+                    show_scalar_bar=False,
+                )
         pl.view_isometric()
         self._renderers[3] = pl.renderer
+        self._add_outline_legend(pl.renderer)
         self._info_text = visutils.ortho_make_text(
             pl.renderer, "", 0.02, 0.02, "left", "bottom", 11
         )
@@ -2349,6 +2449,73 @@ class OrthoViewer:
 
         pl.add_key_event("l", self.toggle_labels)
         pl.add_key_event("h", self.toggle_crosshair)
+        pl.add_key_event("o", self.toggle_outlines)
+
+    def _prepare_outline_cutters(self) -> None:
+        """One cutter per outline and per axis, reused at every move of the cursor."""
+        self._outline_cutters: dict[tuple[str, int], tuple[Any, Any]] = {}
+        self._outline_polys: dict[tuple[str, int], pv.PolyData] = {}
+        self._outline_polys_3d: dict[tuple[str, int], pv.PolyData] = {}
+        self._outline_actors: list = []
+        self._outline_at: dict[int, float] = {}
+        for name, settings in self._outlines.items():
+            for axis in (0, 1, 2):
+                normal = [0.0, 0.0, 0.0]
+                normal[axis] = 1.0
+                plane = vtk.vtkPlane()
+                plane.SetNormal(*normal)
+                cutter = vtk.vtkCutter()
+                cutter.SetCutFunction(plane)
+                cutter.SetInputData(settings["mesh"])
+                self._outline_cutters[(name, axis)] = (plane, cutter)
+                self._outline_polys[(name, axis)] = pv.PolyData()
+                self._outline_polys_3d[(name, axis)] = pv.PolyData()
+
+    def _add_outline_actor(self, name: str, poly: pv.PolyData) -> None:
+        """Add the lines of an outline to the current subplot (they may be empty)."""
+        settings = self._outlines[name]
+        actor = pv.Actor(mapper=pv.DataSetMapper(poly))
+        actor.prop.color = settings["color"]
+        actor.prop.line_width = settings["width"]
+        actor.prop.lighting = False
+        actor.SetVisibility(self._show_outlines)
+        self.plotter.add_actor(actor, reset_camera=False)
+        self._outline_actors.append(actor)
+
+    def _add_outline_legend(self, renderer) -> None:
+        """Names of the outlines, in their colors, at the bottom right of a view."""
+        for i, (name, settings) in enumerate(reversed(self._outlines.items())):
+            text = visutils.ortho_make_text(
+                renderer,
+                name,
+                0.98,
+                0.02 + 0.05 * i,
+                "right",
+                "bottom",
+                11,
+                settings["color"],
+            )
+            self._outline_actors.append(text)  # hidden with the outlines
+
+    def _update_outlines(self, axis: int, value: float) -> None:
+        """Intersect the outlines with the plane normal to ``axis`` at ``value`` (mm)."""
+        lift = self._camera_side(axis) * 2 * self._eps
+        for name in self._outlines:
+            plane, cutter = self._outline_cutters[(name, axis)]
+            origin = [0.0, 0.0, 0.0]
+            origin[axis] = value
+            plane.SetOrigin(*origin)
+            cutter.Update()
+            lines = pv.wrap(cutter.GetOutput())
+            self._outline_polys_3d[(name, axis)].copy_from(lines, deep=True)
+            poly = self._outline_polys[(name, axis)]
+            poly.copy_from(lines, deep=True)
+            if poly.n_points:
+                # lifted above the image and the labels, below the crosshair
+                points = np.array(poly.points)
+                points[:, axis] += lift
+                poly.points = points
+        self._outline_at[axis] = value
 
     ################################################################################################
     # State / refresh
@@ -2413,6 +2580,10 @@ class OrthoViewer:
                 f"{visutils.ORTHO_VIEW_NAMES[axis]}  {i + 1}/{self._shape[axis]}"
             )
 
+            # outlines: only where the slice moved (slicing large surfaces takes time)
+            if self._outlines and self._outline_at.get(axis) != world[axis]:
+                self._update_outlines(axis, float(world[axis]))
+
         self._info_text.SetInput(self._describe_cursor())
         self._render()
 
@@ -2469,6 +2640,18 @@ class OrthoViewer:
         for actor in self._cross_actors:
             actor.SetVisibility(self._show_crosshair)
         self._render()
+
+    def toggle_outlines(self) -> None:
+        """Show/hide the outlines of the surfaces."""
+        self._show_outlines = not self._show_outlines
+        for actor in self._outline_actors:
+            actor.SetVisibility(self._show_outlines)
+        self._render()
+
+    @property
+    def outlines(self) -> list[str]:
+        """Names of the outlines drawn by the viewer."""
+        return list(self._outlines)
 
     def screenshot(self, filename: str | Path, scale: int = 1) -> np.ndarray:
         """Save the current window to an image file and return it as an array."""

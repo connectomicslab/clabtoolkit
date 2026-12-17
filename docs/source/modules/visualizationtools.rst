@@ -189,6 +189,20 @@ Orthogonal viewer of images and parcellations::
     viewer.screenshot("ortho.png")
     viewer.close()
 
+Surfaces on the image, as outlines that follow the slices (see the ``volumetools`` module for colors,
+widths and masks)::
+
+    from clabtoolkit.visualizationtools import OrthoViewer
+
+    # FreeSurfer surfaces are in tkRAS space; a .mgz image knows the shift to the scanner space
+    OrthoViewer("mri/T1.mgz", surfaces=["surf/lh.pial", "surf/lh.white"],
+                surface_space="tkras").show()
+
+    # On a NIfTI image, the c_ras comes from the header of the surface files; give it
+    # (a talairach.lta file or its 3 values) when they do not record it
+    OrthoViewer("flash5.nii.gz", surfaces={"inner skull": "bem/inner_skull.surf"},
+                surface_space="tkras", surface_cras="mri/transforms/talairach.lta").show()
+
 In a separate window (``notebook=False``) a click or a drag in a view moves the cursor, the mouse
-wheel changes the slice, the key ``l`` hides the parcellation and ``h`` the crosshair. The same
+wheel changes the slice, the key ``l`` hides the parcellation, ``h`` the crosshair and ``o`` the outlines. The same
 viewer is available from a parcellation object with ``Parcellation.plot``.
