@@ -5,6 +5,7 @@ and 3D visualization.
 
 import copy
 import os
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -1977,3 +1978,160 @@ def smooth_curve_coordinates(points, sigma=1.0, iterations=1, window_size=5):
         smoothed = new_points
 
     return smoothed
+
+
+####################################################################################################
+####################################################################################################
+############                                                                            ############
+############                                                                            ############
+############          Section 2: Methods to move points between spaces                 ############
+############                                                                            ############
+############                                                                            ############
+####################################################################################################
+####################################################################################################
+def apply_ants_transforms_to_points(
+    coords: np.ndarray,
+    xfm_output: str | Path,
+    invert: bool = False,
+    cont_tech: str = "local",
+    cont_image: str = None,
+) -> np.ndarray:
+    """
+    Move coordinates in mm between two spaces with a previously computed ANTs
+    registration (affine plus, when available, the non-linear warp).
+
+    The transformations follow the naming used by
+    :func:`clabtoolkit.imagetools.apply_multi_transf`, and the points move in the
+    same direction as an image would with the same ``invert`` value: by default
+    from the moving space to the fixed space of the registration. For instance, if
+    the T1w image was registered to the diffusion image (fixed = b0/FA,
+    moving = T1w), ``invert=False`` moves T1w coordinates to diffusion space and
+    ``invert=True`` moves diffusion coordinates to T1w space.
+
+    Parameters
+    ----------
+    coords : np.ndarray
+        Coordinates in scanner RAS mm, with shape (N, 3) or (3,).
+
+    xfm_output : str or Path
+        Any of the transformation files, or their common name (see
+        :func:`clabtoolkit.imagetools.get_ants_transform_files`).
+
+    invert : bool, optional
+        If False, move the points from the moving to the fixed space. If True, move
+        them from the fixed to the moving space. Default is False.
+
+    cont_tech : str, optional
+        Container technology: 'local', 'singularity', 'docker'. Default is 'local'.
+
+    cont_image : str, optional
+        Container image specification. Default is None.
+
+    Returns
+    -------
+    np.ndarray
+        Transformed coordinates in scanner RAS mm, with shape (N, 3).
+
+    Raises
+    ------
+    ValueError
+        If the coordinates do not have 3 columns.
+
+    FileNotFoundError
+        If the affine transformation does not exist.
+
+    RuntimeError
+        If antsApplyTransformsToPoints fails.
+
+    Notes
+    -----
+    - ANTs maps points with the inverse of the transformation it uses to resample
+      images, and works in LPS coordinates. Both are handled here.
+    - The warp is applied only if its file exists, otherwise only the affine is used.
+    - FreeSurfer surfaces are stored in tkregister RAS. Move them to scanner RAS first
+      and back to tkregister RAS before saving them, so FreeSurfer tools place them
+      with the volume geometry of the file (see
+      :meth:`clabtoolkit.surfacetools.Surface.apply_cras`).
+
+    Examples
+    --------
+    >>> # T1w coordinates to diffusion space (T1w registered to the b0)
+    >>> dwi_coords = apply_ants_transforms_to_points(
+    ...     t1_coords, "/xfm/sub-01_from-T1w_to-dwi_xfm.mat"
+    ... )
+    >>>
+    >>> # And back to T1w space
+    >>> t1_coords = apply_ants_transforms_to_points(
+    ...     dwi_coords, "/xfm/sub-01_from-T1w_to-dwi_xfm.mat", invert=True
+    ... )
+    >>>
+    >>> # A white matter surface into diffusion space
+    >>> surf = Surface("lh.white")
+    >>> surf.apply_cras("mri/transforms/talairach.lta")
+    >>> surf.mesh.points = apply_ants_transforms_to_points(
+    ...     surf.mesh.points, "/xfm/sub-01_from-T1w_to-dwi_xfm.mat"
+    ... )
+    >>> surf.apply_cras("mri/transforms/talairach.lta", inverse=True)
+    >>> surf.save_surface("lh.white.dwi")
+    """
+
+    # Imported here because imagetools imports this module through parcellationtools
+    from . import imagetools as cltimg
+
+    coords = np.atleast_2d(np.asarray(coords, dtype=float))
+    if coords.ndim != 2 or coords.shape[1] != 3:
+        raise ValueError(f"coords must have shape (N, 3) or (3,), got {coords.shape}")
+
+    affine_transf, nl_transf, invnl_transf = cltimg.get_ants_transform_files(xfm_output)
+    if not os.path.isfile(affine_transf):
+        raise FileNotFoundError(
+            f"The spatial transformation file does not exist: {affine_transf}"
+        )
+
+    # Points need the inverse of the chain that moves the images in the same direction
+    if invert:
+        transforms = ["-t", nl_transf] if os.path.isfile(nl_transf) else []
+        transforms += ["-t", affine_transf]
+    else:
+        transforms = ["-t", f"[{affine_transf},1]"]
+        if os.path.isfile(invnl_transf):
+            transforms += ["-t", invnl_transf]
+
+    # ANTs reads and writes the points in LPS
+    ras2lps = np.array([-1.0, -1.0, 1.0])
+    in_csv = cltmisc.create_temporary_filename(prefix="points", extension=".csv")
+    out_csv = cltmisc.create_temporary_filename(prefix="points", extension=".csv")
+
+    try:
+        pd.DataFrame(
+            np.column_stack([coords * ras2lps, np.zeros(len(coords))]),
+            columns=["x", "y", "z", "t"],
+        ).to_csv(in_csv, index=False)
+
+        cmd_bashargs = [
+            "antsApplyTransformsToPoints",
+            "-d",
+            "3",
+            "-i",
+            in_csv,
+            "-o",
+            out_csv,
+        ] + transforms
+
+        cmd_cont = cltmisc.generate_container_command(
+            cmd_bashargs, cont_tech, cont_image
+        )
+        result = subprocess.run(
+            cmd_cont, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        if result.returncode != 0 or not os.path.isfile(out_csv):
+            raise RuntimeError(f"antsApplyTransformsToPoints failed:\n{result.stdout}")
+
+        out_coords = pd.read_csv(out_csv)[["x", "y", "z"]].to_numpy() * ras2lps
+
+    finally:
+        for tmp_file in (in_csv, out_csv):
+            if os.path.isfile(tmp_file):
+                os.remove(tmp_file)
+
+    return out_coords

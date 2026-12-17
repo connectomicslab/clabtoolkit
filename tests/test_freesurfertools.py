@@ -406,6 +406,102 @@ class TestCreateFromData:
 
 
 ####################################################################################################
+class TestConstructionFromData:
+    REGTABLE = np.array(
+        [
+            [255, 0, 0, 0, RED],
+            [0, 255, 0, 0, GREEN],
+            [0, 0, 255, 0, BLUE],
+        ],
+        dtype=np.int32,
+    )
+
+    def test_basic(self):
+        annot = AnnotParcellation(
+            codes=[RED, RED, GREEN, BLUE],
+            regtable=self.REGTABLE,
+            regnames=["regA", "regB", "regC"],
+            annot_id="built",
+            hemi="rh",
+        )
+        assert annot.is_loaded()
+        assert annot.id == "built"
+        assert annot.hemi == "rh"
+        assert annot.filename is None and annot.path is None and annot.name is None
+        np.testing.assert_array_equal(annot.codes, [RED, RED, GREEN, BLUE])
+        np.testing.assert_array_equal(annot.regtable, self.REGTABLE)
+        assert annot.regnames == ["regA", "regB", "regC"]
+
+    def test_types(self):
+        annot = AnnotParcellation(
+            codes=np.array([RED, GREEN], dtype=np.float32), regtable=self.REGTABLE
+        )
+        assert annot.codes.dtype == np.int32
+        assert annot.regtable.dtype == np.int32
+
+    def test_names_are_generated(self):
+        annot = AnnotParcellation(codes=[RED, GREEN, BLUE], regtable=self.REGTABLE)
+        assert annot.regnames == ["auto-roi-001", "auto-roi-002", "auto-roi-003"]
+
+    def test_rows_without_vertices_are_dropped(self):
+        annot = AnnotParcellation(
+            codes=[RED, BLUE], regtable=self.REGTABLE, regnames=["a", "b", "c"]
+        )
+        assert annot.regnames == ["a", "c"]
+        assert annot.regtable[:, 4].tolist() == [RED, BLUE]
+
+    def test_colors_between_0_and_1_are_rounded(self):
+        # 0.3 * 255 = 76.5: rounded, not truncated
+        regtable = np.array([[1.0, 0.3, 0.0, 1.0, RED], [0.0, 1.0, 0.0, 1.0, GREEN]])
+        annot = AnnotParcellation(codes=[RED, GREEN], regtable=regtable)
+        np.testing.assert_array_equal(
+            annot.regtable[:, :3], [[255, 76, 0], [0, 255, 0]]
+        )
+
+    def test_the_inputs_are_not_modified(self):
+        regtable = np.array([[1.0, 0.0, 0.0, 1.0, RED]])
+        codes = np.array([RED, RED])
+        names = ["a"]
+        annot = AnnotParcellation(codes=codes, regtable=regtable, regnames=names)
+        annot.codes[:] = 0
+        np.testing.assert_array_equal(regtable, [[1.0, 0.0, 0.0, 1.0, RED]])
+        np.testing.assert_array_equal(codes, [RED, RED])
+        assert names == ["a"]
+
+    def test_the_annotation_can_be_saved(self, tmp_path):
+        file = tmp_path / "lh.built.annot"
+        annot = AnnotParcellation(
+            codes=[RED, GREEN, GREEN, BLUE],
+            regtable=self.REGTABLE,
+            regnames=["regA", "regB", "regC"],
+        )
+        annot.save_annotation(str(file))
+        loaded = AnnotParcellation(file)
+        np.testing.assert_array_equal(loaded.codes, [RED, GREEN, GREEN, BLUE])
+        assert loaded.regnames == ["regA", "regB", "regC"]
+
+    def test_errors(self, annot_file):
+        with pytest.raises(ValueError, match="cannot be given together"):
+            AnnotParcellation(annot_file, codes=[RED], regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match="require the vertex-wise codes"):
+            AnnotParcellation(regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match="colortable .regtable. is required"):
+            AnnotParcellation(codes=[RED])
+        with pytest.raises(ValueError, match="1D array"):
+            AnnotParcellation(codes=[[RED]], regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match="integer values"):
+            AnnotParcellation(codes=[0.5], regtable=self.REGTABLE)
+        with pytest.raises(ValueError, match=r"\(n_regions, 5\)"):
+            AnnotParcellation(codes=[RED], regtable=self.REGTABLE[:, :4])
+        with pytest.raises(ValueError, match="2 region names"):
+            AnnotParcellation(
+                codes=[RED], regtable=self.REGTABLE, regnames=["a", "b"]
+            )
+        with pytest.raises(ValueError, match="None of the vertex-wise values"):
+            AnnotParcellation(codes=[7, 8], regtable=self.REGTABLE)
+
+
+####################################################################################################
 class TestGetInfo:
     def test_info_of_a_simulated_annotation(self, annot):
         info = annot.get_info(verbose=False)
@@ -687,6 +783,13 @@ class TestFillParcellation:
         assert names == ["left", "right"]
         assert table.shape == (2, 5)
 
+    def test_without_a_label_file_every_vertex_is_filled(self, setup):
+        annot, surf, _, _ = setup
+        _, labels, _, _ = annot.fill_parcellation(None, surf)
+        assert labels[5] == RED
+        assert labels[10] == GREEN
+        assert (labels != 0).all()
+
     def test_missing_files(self, setup):
         annot, surf, cortex, tmp_path = setup
         with pytest.raises(ValueError, match="Surface file not found"):
@@ -717,19 +820,19 @@ class TestCorrectVertexwiseParcellation:
     def test_lone_vertices_are_always_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=2)
-        assert corrected[32] == 0
+        assert corrected[32] == RED  # removed, then refilled by its red neighbours
         assert corrected[21] == GREEN and corrected[22] == GREEN
 
     def test_small_clusters_are_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=5)
-        assert (corrected[[21, 22, 32]] == 0).all()
+        assert (corrected[[21, 22, 32]] == RED).all()
         assert (corrected[:12] == GREEN).all()
 
     def test_without_a_size_every_non_largest_cluster_is_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf)
-        assert (corrected[[21, 22, 32]] == 0).all()
+        assert (corrected[[21, 22, 32]] == RED).all()
         assert (corrected[:12] == GREEN).all()
 
     def test_the_remaining_vertices_do_not_change(self, setup):
@@ -743,7 +846,13 @@ class TestCorrectVertexwiseParcellation:
     def test_regions_below_the_size_are_removed(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=13)
-        assert (corrected[:12] == 0).all()  # the green region has only 12 vertices
+        # the green region has only 12 vertices: it is removed and refilled with red
+        assert (corrected == RED).all()
+
+    def test_without_a_cortex_label_every_vertex_is_refilled(self, setup):
+        annot, surf, _ = setup
+        corrected = annot.correct_vertexwise_parcellation(surf, min_cluster_size=5)
+        assert (corrected != 0).all()
 
     def test_the_cortex_label_refills_the_removed_vertices(self, setup):
         annot, surf, cortex = setup
@@ -752,6 +861,36 @@ class TestCorrectVertexwiseParcellation:
         )
         assert (corrected != 0).all()
         assert (corrected[[21, 22, 32]] == RED).all()
+
+    def test_the_cortex_label_limits_the_refilling(self, setup, tmp_path):
+        annot, surf, _ = setup
+        cortex = write_cortex_label(
+            tmp_path / "small.label",
+            [v for v in range(self.N * self.N) if v != 32],
+        )
+        corrected = annot.correct_vertexwise_parcellation(
+            surf, cortex_file=cortex, min_cluster_size=5
+        )
+        assert corrected[32] == 0  # outside the cortex label: removed, not refilled
+        assert (corrected[[21, 22]] == RED).all()
+
+    def test_without_filling_the_removed_vertices_stay_unlabeled(self, setup):
+        annot, surf, cortex = setup
+        before = annot.codes.copy()
+        corrected = annot.correct_vertexwise_parcellation(
+            surf, cortex_file=cortex, min_cluster_size=5, fill=False
+        )
+        removed = np.zeros(before.size, dtype=bool)
+        removed[[21, 22, 32]] = True
+        assert (corrected[removed] == 0).all()
+        np.testing.assert_array_equal(corrected[~removed], before[~removed])
+
+    def test_without_filling_regions_below_the_size_are_zeroed(self, setup):
+        annot, surf, _ = setup
+        corrected = annot.correct_vertexwise_parcellation(
+            surf, min_cluster_size=13, fill=False
+        )
+        assert (corrected[:12] == 0).all()  # the green region has only 12 vertices
 
     def test_the_annotation_is_updated(self, setup):
         annot, surf, _ = setup
@@ -762,14 +901,14 @@ class TestCorrectVertexwiseParcellation:
         annot, surf, _ = setup
         surface = cltsurf.Surface(surf)
         corrected = annot.correct_vertexwise_parcellation(surface, min_cluster_size=5)
-        assert corrected[32] == 0
+        assert corrected[32] == RED
 
     def test_path_objects_are_accepted(self, setup):
         annot, surf, _ = setup
         corrected = annot.correct_vertexwise_parcellation(
             Path(surf), min_cluster_size=5
         )
-        assert corrected[32] == 0
+        assert corrected[32] == RED
 
 
 ####################################################################################################

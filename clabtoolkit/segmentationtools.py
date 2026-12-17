@@ -248,9 +248,9 @@ def abased_parcellation(
                 "-r",
                 t1,
                 "-t",
-                xfm_invnl,
-                "-t",
                 "[" + xfm_affine + ",1]",
+                "-t",
+                xfm_invnl,
                 "-n",
                 interp,
             ]
@@ -275,9 +275,9 @@ def abased_parcellation(
                 "-r",
                 t1,
                 "-t",
-                xfm_invnl,
-                "-t",
                 "[" + xfm_affine + ",1]",
+                "-t",
+                xfm_invnl,
                 "-n",
                 "NearestNeighbor",
             ]

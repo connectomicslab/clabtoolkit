@@ -18,6 +18,30 @@ from . import colorstools as cltcol
 from . import misctools as cltmisc
 from . import plottools as cltplot
 
+# Extensions of the delimited text files holding a connectivity matrix
+_TEXT_MATRIX_EXTENSIONS = (".csv", ".tsv", ".txt")
+
+# Matplotlib diverging colormaps (their reversed "_r" versions are also diverging)
+_DIVERGING_CMAPS = frozenset(
+    {
+        "PiYG",
+        "PRGn",
+        "BrBG",
+        "PuOr",
+        "RdGy",
+        "RdBu",
+        "RdYlBu",
+        "RdYlGn",
+        "Spectral",
+        "coolwarm",
+        "bwr",
+        "seismic",
+        "berlin",
+        "managua",
+        "vanimo",
+    }
+)
+
 
 class Connectome:
     """
@@ -70,7 +94,9 @@ class Connectome:
         matrix : np.ndarray, str, Path, or None
             Can be:
             - np.ndarray: Connectivity matrix (n_regions x n_regions)
-            - str or Path: Path to HDF5 file to load
+            - str or Path: Path to the file to load. A .csv, .tsv or .txt file is
+              read as a delimited text matrix (see ``load_csv``), any other file as
+              HDF5.
             - None: Create empty Connectome
         name : str, optional
             Name for the connectome. If loading from file and None, uses filename stem.
@@ -95,6 +121,7 @@ class Connectome:
 
         >>> # From file
         >>> conn = Connectome('/path/to/connectome.h5')
+        >>> conn = Connectome('/path/to/connectome.tsv')
 
         >>> # Empty connectome
         >>> conn = Connectome(name='my_network')
@@ -190,7 +217,19 @@ class Connectome:
 
         # Load from file if specified
         if load_from_file:
-            self.load_h5(filepath)
+            if filepath.suffix.lower() in _TEXT_MATRIX_EXTENSIONS:
+                self.load_csv(
+                    filepath,
+                    name,
+                    region_coords,
+                    region_names,
+                    region_index,
+                    region_colors,
+                    modality,
+                    affine,
+                )
+            else:
+                self.load_h5(filepath)
 
     #################################################################################
     @staticmethod
@@ -360,14 +399,15 @@ class Connectome:
         region_colors: np.ndarray | list | None = None,
         modality: str = "unknown",
         affine: np.ndarray | None = None,
+        delimiter: str | None = None,
     ) -> "Connectome":
         """
-        Create a Connectome object from a CSV file.
+        Create a Connectome object from a delimited text file (CSV, TSV, ...).
 
         Parameters:
         -----------
         filename : str or Path
-            Path to the CSV file containing connectivity data
+            Path to the text file containing connectivity data
         name : str, optional
             Name for the connectome. If None, uses filename stem.
         region_coords : np.ndarray, optional
@@ -382,6 +422,9 @@ class Connectome:
             Type of connectivity (default: 'unknown')
         affine : np.ndarray, optional
             4x4 affine transformation matrix
+        delimiter : str, optional
+            Column separator. If None (default) it is detected from the first line
+            of the file (tab, comma, semicolon or whitespace).
 
         Returns:
         --------
@@ -403,6 +446,7 @@ class Connectome:
             region_colors,
             modality,
             affine,
+            delimiter,
         )
         return connectome
 
@@ -501,6 +545,30 @@ class Connectome:
             )
 
     #################################################################################
+    @staticmethod
+    def _detect_delimiter(filename: Path) -> str | None:
+        """
+        Detect the column separator of a delimited text matrix from its first data
+        line (the first one that is not empty nor a '#' comment).
+
+        Returns:
+        --------
+        str or None : "\\t", "," or ";", or None for whitespace (numpy's default).
+        """
+        with open(filename) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    break
+            else:
+                return None
+
+        for delimiter in ("\t", ",", ";"):
+            if delimiter in line:
+                return delimiter
+        return None
+
+    #################################################################################
     def load_csv(
         self,
         filename: str | Path,
@@ -511,14 +579,15 @@ class Connectome:
         region_colors: np.ndarray | list | None = None,
         modality: str = "unknown",
         affine: np.ndarray | None = None,
+        delimiter: str | None = None,
     ) -> None:
         """
-        Load connectivity data from a CSV file.
+        Load connectivity data from a delimited text file (CSV, TSV, ...).
 
         Parameters:
         -----------
         filename : str or Path
-            Path to the CSV file containing connectivity data
+            Path to the text file containing connectivity data
         name : str, optional
             Name for the connectome.
         region_coords : np.ndarray, optional
@@ -533,17 +602,23 @@ class Connectome:
             Type of connectivity (default: 'unknown')
         affine : np.ndarray, optional
             4x4 affine transformation matrix
+        delimiter : str, optional
+            Column separator. If None (default) it is detected from the first line
+            of the file (tab, comma, semicolon or whitespace).
         """
         filename = Path(filename)
 
         if not filename.exists():
             raise FileNotFoundError(f"File not found: {filename}")
 
-        matrix = np.loadtxt(filename, delimiter=",")
+        if delimiter is None:
+            delimiter = self._detect_delimiter(filename)
 
-        if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
+        matrix = np.loadtxt(filename, delimiter=delimiter, ndmin=2)
+
+        if matrix.shape[0] != matrix.shape[1]:
             raise ValueError(
-                f"CSV must contain a square connectivity matrix, got shape {matrix.shape}"
+                f"The file must contain a square connectivity matrix, got shape {matrix.shape}"
             )
 
         self.matrix = matrix
@@ -1539,6 +1614,18 @@ class Connectome:
         return blocks
 
     #################################################################################
+    @staticmethod
+    def _is_diverging_cmap(cmap) -> bool:
+        """
+        Whether ``cmap`` (a name or a matplotlib Colormap) is one of matplotlib's
+        diverging colormaps, reversed ("_r") or not.
+        """
+        name = cmap if isinstance(cmap, str) else getattr(cmap, "name", "")
+        if name.endswith("_r"):
+            name = name[:-2]
+        return name in _DIVERGING_CMAPS
+
+    #################################################################################
     def plot_matrix(
         self,
         figsize: tuple[int, int] = (12, 10),
@@ -1552,6 +1639,7 @@ class Connectome:
         save_path: str | Path | None = None,
         dpi: int = 150,
         overwrite: bool = True,
+        center_zero: bool | None = None,
     ) -> None:
         """
         Plot the connectivity matrix as a heatmap.
@@ -1563,7 +1651,9 @@ class Connectome:
         show_labels : bool
             Whether to show region names on axes
         cmap : str
-            Colormap for the heatmap
+            Colormap for the heatmap. With a diverging colormap (e.g. 'RdBu_r',
+            'coolwarm', 'seismic') the color scale is centered at 0 (see
+            ``center_zero``).
         threshold : float, optional
             Threshold value for displaying connections. Values below threshold will be set to 0.
         threshold_mode : str
@@ -1587,6 +1677,11 @@ class Connectome:
             Default is 150.
         overwrite : bool
             Whether to overwrite ``save_path`` if it already exists. Default is True.
+        center_zero : bool, optional
+            Whether to center the color scale at 0, using symmetric limits
+            ``[-max(|values|), max(|values|)]`` so 0 takes the middle color of the
+            colormap. If None (default) it is done only when ``cmap`` is a
+            diverging colormap. Set it to True for a custom diverging colormap.
 
         Raises:
         -------
@@ -1643,8 +1738,17 @@ class Connectome:
             order = np.concatenate([block for _, block in group_blocks])
             matrix_to_plot = matrix_to_plot[np.ix_(order, order)]
 
+        # Center diverging colormaps at 0 with symmetric limits
+        if center_zero is None:
+            center_zero = self._is_diverging_cmap(cmap)
+        vmin = vmax = None
+        if center_zero and matrix_to_plot.size > 0:
+            limit = float(np.nanmax(np.abs(matrix_to_plot)))
+            if np.isfinite(limit) and limit > 0:
+                vmin, vmax = -limit, limit
+
         # Create heatmap
-        im = plt.imshow(matrix_to_plot, cmap=cmap, aspect="equal")
+        im = plt.imshow(matrix_to_plot, cmap=cmap, vmin=vmin, vmax=vmax, aspect="equal")
         plt.colorbar(im, label="Connection Strength")
 
         # Add threshold info to title

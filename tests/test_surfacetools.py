@@ -1,6 +1,7 @@
 """Tests for clabtoolkit.surfacetools."""
 
 import copy
+import os
 import warnings
 from pathlib import Path
 
@@ -397,6 +398,52 @@ class TestGeometry:
         bare.compute_normals()
         assert np.allclose(bare.get_normals(), first)
 
+    def test_outward_normals_of_inverted_faces(self, bare):
+        flipped = Surface(vertices=bare.get_vertices(), faces=bare.get_faces()[:, ::-1])
+        flipped.compute_normals()
+        assert (np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) < 0).all()
+        flipped.compute_normals(outward=True)
+        assert (np.sum(flipped.get_normals() * flipped.get_vertices(), axis=1) > 0).all()
+
+    def test_normal_of_an_isolated_vertex_is_zero(self):
+        verts = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [5, 5, 5]], dtype=float)
+        surf = Surface(vertices=verts, faces=np.array([[0, 1, 2]]))
+        surf.compute_normals()
+        normals = surf.get_normals()
+        assert np.allclose(normals[:3], [0, 0, 1]) and np.allclose(normals[3], 0)
+
+    def test_enclosed_volume(self):
+        surf = Surface.simulate_surface("sphere", radius=10, maps=None)
+        volume = surf.get_enclosed_volume(signed=True)
+        assert volume > 0
+        assert volume == pytest.approx(surf.mesh.volume)
+        assert volume == pytest.approx(4 / 3 * np.pi * 10**3, rel=0.02)
+        flipped = Surface(vertices=surf.get_vertices(), faces=surf.get_faces()[:, ::-1])
+        assert flipped.get_enclosed_volume(signed=True) == pytest.approx(-volume)
+        assert flipped.get_enclosed_volume() == pytest.approx(volume)
+
+    def test_edge_graph(self, bare):
+        graph = bare.get_edge_graph()
+        edges = bare.get_edges()
+        verts = bare.get_vertices()
+        assert graph.shape == (N_VERTS, N_VERTS) and graph.nnz == 2 * N_EDGES
+        assert (graph != graph.T).nnz == 0  # Symmetric
+        i, j = edges[0]
+        assert graph[i, j] == pytest.approx(np.linalg.norm(verts[i] - verts[j]))
+        binary = bare.get_edge_graph(weighted=False)
+        assert set(np.unique(binary.data)) == {1.0}
+
+    def test_edge_graph_keeps_zero_length_edges_and_isolated_vertices(self):
+        # Vertices 1 and 3 coincide; vertex 4 belongs to no face
+        verts = np.array(
+            [[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 0, 0], [9, 9, 9]], dtype=float
+        )
+        surf = Surface(vertices=verts, faces=np.array([[0, 1, 2], [1, 3, 2]]))
+        graph = surf.get_edge_graph()
+        assert graph.shape == (5, 5)
+        assert 0 < graph[1, 3] < 1e-9
+        assert graph[4].nnz == 0
+
     def test_bounding_box(self):
         surf = Surface.simulate_surface("sphere", radius=10, maps=None)
         bbox = surf.get_bounding_box()
@@ -506,6 +553,29 @@ class TestOverlays:
         with pytest.raises(ValueError, match="not found"):
             sphere.remove_overlay("nope")
 
+    def test_copy_maps(self, parc, bare):
+        assert bare.copy_maps(parc, ["thickness", "Sim"]) == ["thickness", "Sim"]
+        assert np.array_equal(bare.mesh.point_data["Sim"], parc.mesh.point_data["Sim"])
+        assert bare.colortables["Sim"]["names"] == parc.colortables["Sim"]["names"]
+        # Copies, not views of the source
+        bare.mesh.point_data["thickness"][:] = 0
+        assert parc.mesh.point_data["thickness"].any()
+
+    def test_copy_maps_overwrite(self, parc, bare):
+        bare.mesh.point_data["thickness"] = np.zeros(N_VERTS)
+        assert bare.copy_maps(parc, "thickness") == []
+        assert not bare.mesh.point_data["thickness"].any()
+        assert bare.copy_maps(parc, "thickness", overwrite=True) == ["thickness"]
+        assert np.array_equal(
+            bare.mesh.point_data["thickness"], parc.mesh.point_data["thickness"]
+        )
+
+    def test_copy_maps_errors(self, parc, two_surfs):
+        with pytest.raises(ValueError, match="vertices"):
+            two_surfs[1].copy_maps(parc, "thickness")
+        with pytest.raises(ValueError, match="not found"):
+            two_surfs[0].copy_maps(parc, "nope")
+
     def test_overlay_info_scalar(self, sphere):
         info = sphere.get_overlay_info("thickness")
         assert info["name"] == "thickness" and info["data_shape"] == (N_VERTS,)
@@ -516,6 +586,30 @@ class TestOverlays:
         assert info["has_colortable"] is True and info["num_regions"] == 10
         assert info["region_names"] == list(annot.regnames)
         assert info["data_shape"] == (N_VERTS,)
+
+    def test_get_map_returns_values(self, sphere):
+        values = sphere.get_map("thickness")
+        assert isinstance(values, np.ndarray) and values.shape == (N_VERTS,)
+        np.testing.assert_array_equal(values, sphere.mesh.point_data["thickness"])
+
+    def test_get_map_multicomponent(self, bare):
+        bare.compute_normals()
+        assert bare.get_map("Normals").shape == (N_VERTS, 3)
+
+    def test_get_map_copy_does_not_change_surface(self, sphere):
+        before = sphere.mesh.point_data["thickness"][0]
+        values = sphere.get_map("thickness")
+        values[0] = before + 100
+        assert sphere.mesh.point_data["thickness"][0] == before
+
+    def test_get_map_without_copy_shares_memory(self, sphere):
+        values = sphere.get_map("thickness", copy=False)
+        values[0] = 123.0
+        assert sphere.mesh.point_data["thickness"][0] == 123.0
+
+    def test_get_map_unknown(self, sphere):
+        with pytest.raises(ValueError, match="'nope' not found.*thickness"):
+            sphere.get_map("nope")
 
     def test_overlay_info_unknown_overlay_is_empty(self, sphere):
         info = sphere.get_overlay_info("nope")
@@ -601,6 +695,72 @@ class TestAnnotation:
 
 
 ####################################################################################################
+class TestMapToAnnotation:
+    def test_the_annotation_matches_the_map(self, parc, annot):
+        converted = parc.map_to_annotation("Sim")
+        assert isinstance(converted, cltfree.AnnotParcellation)
+        np.testing.assert_array_equal(converted.codes, annot.codes)
+        np.testing.assert_array_equal(converted.regtable, annot.regtable)
+        assert converted.regnames == list(annot.regnames)
+
+    def test_colors_are_rescaled_and_stored_as_integers(self, parc):
+        converted = parc.map_to_annotation("Sim")
+        assert converted.regtable.dtype == np.int32
+        assert converted.codes.dtype == np.int32
+        assert converted.regtable[:, :3].max() > 1  # 0-255, not 0-1 as on the surface
+
+    def test_id_and_hemisphere(self, parc):
+        parc.hemi = "rh"
+        assert parc.map_to_annotation("Sim").id == "Sim"
+        converted = parc.map_to_annotation("Sim", annot_id="custom")
+        assert converted.id == "custom"
+        assert converted.hemi == "rh"
+
+    def test_the_surface_is_not_modified(self, parc):
+        before = copy.deepcopy(parc.colortables["Sim"])
+        values = parc.mesh.point_data["Sim"].copy()
+        converted = parc.map_to_annotation("Sim")
+        converted.codes[:] = 0
+        converted.regtable[:] = 0
+        np.testing.assert_array_equal(
+            parc.colortables["Sim"]["color_table"], before["color_table"]
+        )
+        assert parc.colortables["Sim"]["names"] == before["names"]
+        np.testing.assert_array_equal(parc.mesh.point_data["Sim"], values)
+
+    def test_unused_regions_are_left_out(self, parc, annot):
+        # Relabel the first region with the second one
+        values = parc.mesh.point_data["Sim"]
+        values[values == annot.regtable[0, 4]] = annot.regtable[1, 4]
+        parc.mesh.point_data["Sim"] = values
+        converted = parc.map_to_annotation("Sim")
+        assert converted.regnames == list(annot.regnames[1:])
+
+    def test_roundtrip_through_the_surface(self, parc, annot):
+        other = Surface.simulate_surface(seed=42, shape="sphere", maps=None)
+        other.load_annotation(parc.map_to_annotation("Sim"), parc_name="Back")
+        np.testing.assert_array_equal(other.mesh.point_data["Back"], annot.codes)
+        assert other.colortables["Back"]["names"] == list(annot.regnames)
+
+    def test_the_annotation_can_be_saved(self, tmp_path, parc, annot):
+        file = tmp_path / "lh.converted.annot"
+        parc.map_to_annotation("Sim").save_annotation(str(file))
+        loaded = cltfree.AnnotParcellation(str(file))
+        np.testing.assert_array_equal(loaded.codes, annot.codes)
+        assert list(loaded.regnames) == list(annot.regnames)
+
+    def test_errors(self, parc):
+        with pytest.raises(ValueError, match="not found"):
+            parc.map_to_annotation("nope")
+        with pytest.raises(ValueError, match="has no colortable"):
+            parc.map_to_annotation("thickness")
+        with pytest.raises(ValueError, match="non-empty string"):
+            parc.map_to_annotation("")
+        with pytest.raises(RuntimeError, match="No surface data"):
+            Surface().map_to_annotation("Sim")
+
+
+####################################################################################################
 # Scalar maps
 ####################################################################################################
 class TestScalarMaps:
@@ -674,6 +834,27 @@ class TestScalarMaps:
         nib.save(gii, str(tmp_path / "short.shape.gii"))
         with pytest.raises(ValueError, match="number of vertices"):
             Surface(surf_file).load_scalar_maps(tmp_path / "short.shape.gii")
+
+    @pytest.mark.parametrize("ext", ["mgh", "mgz"])
+    def test_load_from_mgh_map_file(self, tmp_path, sphere, surf_file, ext):
+        map_file = tmp_path / f"lh.thickness.{ext}"
+        sphere.export_map("thickness", str(map_file))
+        surf = Surface(surf_file)
+        surf.load_scalar_maps(map_file)  # name taken from the file name
+        assert surf.list_overlays()["thickness"] == "scalar"
+        assert np.allclose(
+            surf.mesh.point_data["thickness"],
+            sphere.mesh.point_data["thickness"],
+            atol=1e-5,
+        )
+        surf.load_scalar_maps(str(map_file), maps_names="Thick")
+        assert "Thick" in surf.list_overlays()
+
+    def test_mgh_map_with_wrong_vertex_count(self, tmp_path, surf_file):
+        img = nib.MGHImage(np.zeros((N_VERTS - 1, 1, 1), dtype=np.float32), np.eye(4))
+        nib.save(img, str(tmp_path / "short.mgh"))
+        with pytest.raises(ValueError, match="number of vertices"):
+            Surface(surf_file).load_scalar_maps(tmp_path / "short.mgh")
 
     def test_vertexwise_numpy_array(self, bare):
         values = np.linspace(0, 1, N_VERTS)
@@ -1071,6 +1252,40 @@ class TestSaveAndExport:
         assert np.allclose(verts, bare.get_vertices(), atol=1e-4)
         assert np.array_equal(faces, bare.get_faces())
 
+    def test_the_volume_geometry_is_kept(self, tmp_path, bare):
+        """FreeSurfer tools need the volume geometry to place the surface in space."""
+        volume_info = {
+            "head": np.array([2, 0, 20], dtype=np.int32),
+            "valid": "1  # volume info valid",
+            "filename": "orig.mgz",
+            "volume": np.array([256, 256, 256]),
+            "voxelsize": np.array([1.0, 1.0, 1.0]),
+            "xras": np.array([-1.0, 0.0, 0.0]),
+            "yras": np.array([0.0, 0.0, -1.0]),
+            "zras": np.array([0.0, 1.0, 0.0]),
+            "cras": np.array([0.5, 30.0, -30.0]),
+        }
+        source = os.path.join(str(tmp_path), "lh.white")
+        nib.freesurfer.write_geometry(
+            source, bare.get_vertices(), bare.get_faces(), volume_info=volume_info
+        )
+
+        surf = Surface(source)
+        np.testing.assert_allclose(surf.volume_info["cras"], volume_info["cras"])
+
+        saved = os.path.join(str(tmp_path), "lh.white.copy")
+        surf.save_surface(saved)
+        *_, saved_info = nib.freesurfer.read_geometry(saved, read_metadata=True)
+        assert saved_info["filename"] == "orig.mgz"
+        for key in ("volume", "voxelsize", "xras", "yras", "zras", "cras"):
+            np.testing.assert_allclose(saved_info[key], volume_info[key])
+
+    def test_no_volume_geometry(self, surf_file, tmp_path, bare):
+        assert Surface(surf_file).volume_info is None
+        gifti = os.path.join(str(tmp_path), "surf.surf.gii")
+        bare.save_surface(gifti, format="gifti")
+        assert Surface(gifti).volume_info is None
+
     def test_extension_is_added_for_pyvista_formats(self, tmp_path, bare):
         bare.save_surface(str(tmp_path / "surface"), format="ply")
         assert (tmp_path / "surface.ply").is_file()
@@ -1172,6 +1387,16 @@ class TestSaveAndExport:
         assert Path(file).is_file()
         values = nib.freesurfer.read_morph_data(file)
         assert np.allclose(values, sphere.mesh.point_data["thickness"], atol=1e-5)
+        # FreeSurfer keeps the number of faces in the header
+        with open(file, "rb") as f:
+            f.seek(7)
+            assert int(np.fromfile(f, ">i4", 1)[0]) == N_FACES
+
+    def test_exported_gifti_map_keeps_its_name(self, tmp_path, sphere):
+        file = sphere.export_map("thickness", str(tmp_path / "lh.thickness.shape.gii"))
+        darray = nib.load(file).darrays[0]
+        assert darray.meta["Name"] == "thickness"
+        assert np.allclose(darray.data, sphere.mesh.point_data["thickness"], atol=1e-5)
 
     def test_export_parcellation_as_annot(self, tmp_path, parc, annot):
         file = parc.export_map("Sim", str(tmp_path / "lh.sim.annot"))

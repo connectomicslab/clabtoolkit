@@ -3146,6 +3146,7 @@ class ColorTableLoader:
         out_file: str = None,
         boolappend: bool = False,
         overwrite: bool = True,
+        headerlines: list | str = None,
     ):
         """
         Write a FreeSurfer format lookup table file.
@@ -3178,6 +3179,14 @@ class ColorTableLoader:
         overwrite : bool, optional
             If True, overwrite an existing file. If False, an existing file is left
             unchanged and a warning is printed. Default is True.
+
+        headerlines : list or str, optional
+            Header lines to write at the top of the file. If None, the
+            'headerlines' entry of ``lut_df`` (as returned by ``load_colortable``)
+            is used. If neither provides header lines, a default header with a
+            timestamp is generated (only when the file is created, not when
+            appending). Lines that do not start with '#' are commented out.
+            Default is None.
 
         Returns
         -------
@@ -3212,7 +3221,10 @@ class ColorTableLoader:
         names = lut_df["name"]
         colors = lut_df["color"]
         opacities = lut_df["opacity"]
-        headerlines = []
+
+        # Fall back to the header lines stored in the table (e.g. by load_colortable)
+        if headerlines is None and isinstance(lut_df, dict):
+            headerlines = lut_df.get("headerlines") or None
 
         # Move the opacity to the range of 0-255
         opacities = [int(op * 255) for op in opacities]
@@ -3236,15 +3248,20 @@ class ColorTableLoader:
             )
             now = datetime.now()
             date_time = now.strftime("%m/%d/%Y, %H:%M:%S")
-            headerlines = [
-                f"# $Id: {out_file} {date_time} \n",
-            ]
+            headerlines = [f"# $Id: {out_file} {date_time}"]
         elif isinstance(headerlines, str):
             headerlines = [headerlines]
-        elif isinstance(headerlines, list):
-            pass
+        elif isinstance(headerlines, (list, tuple)):
+            headerlines = list(headerlines)
         else:
             raise ValueError("The headerlines parameter must be a list or a string")
+
+        # Make every header line a comment (read_luttable strips the '#')
+        headerlines = [str(line).rstrip("\n\r") for line in headerlines]
+        headerlines = [
+            line if line.lstrip().startswith("#") else f"# {line}"
+            for line in headerlines
+        ]
 
         if boolappend:
             if not os.path.exists(out_file):

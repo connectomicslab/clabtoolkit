@@ -13,6 +13,7 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 import pyvista as pv
+from scipy.sparse import csr_matrix
 
 from . import colorstools as cltcol
 
@@ -55,6 +56,12 @@ class Surface:
 
     colortables : dict
         Dictionary storing color table information for parcellations.
+
+    volume_info : dict or None
+        Geometry of the volume a FreeSurfer surface was created from, as stored in
+        the surface file. It is written back by :meth:`export_to_freesurfer`, so
+        FreeSurfer tools can place the surface (stored in tkregister RAS) in scanner
+        space. None if the surface does not come from a FreeSurfer file.
 
     Examples
     --------
@@ -175,6 +182,7 @@ class Surface:
         self.hemi = None
         self.active_scalar = "default"
         self.colortables: dict[str, dict] = {}
+        self.volume_info = None
 
         # Create the default colortable for the surface
 
@@ -308,7 +316,7 @@ class Surface:
         color = cltcol.harmonize_colors(color, output_format="rgb")
 
         # Load the surface geometry
-        self.mesh = self._read_mesh_file(self.surf)
+        self.mesh, self.volume_info = self._read_mesh_file(self.surf)
 
         # Hemisphere detection from filename. An explicit hemisphere always wins.
         if hemi is not None:
@@ -331,7 +339,7 @@ class Surface:
 
     ##############################################################################################
     @staticmethod
-    def _read_mesh_file(surface_file: str) -> pv.PolyData:
+    def _read_mesh_file(surface_file: str) -> tuple[pv.PolyData, dict | None]:
         """
         Read a surface file into a triangulated PyVista mesh.
 
@@ -350,6 +358,9 @@ class Surface:
         -------
         pv.PolyData
             Triangulated surface mesh.
+
+        dict or None
+            Volume geometry stored in a FreeSurfer surface file, or None.
 
         Raises
         ------
@@ -377,9 +388,12 @@ class Surface:
                 )
 
             faces = np.asarray(faces)
-            return pv.PolyData(
-                np.asarray(vertices, dtype=np.float32),
-                np.c_[np.full(len(faces), 3), faces],
+            return (
+                pv.PolyData(
+                    np.asarray(vertices, dtype=np.float32),
+                    np.c_[np.full(len(faces), 3), faces],
+                ),
+                None,
             )
 
         if name.endswith(tuple(Surface.PYVISTA_EXTENSIONS)):
@@ -391,8 +405,16 @@ class Surface:
                 ) from e
         else:
             try:
-                vertices, faces = nib.freesurfer.read_geometry(surface_file)
-                return pv.PolyData(vertices, np.c_[np.full(len(faces), 3), faces])
+                # Files without volume geometry make nibabel warn
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    vertices, faces, volume_info = nib.freesurfer.read_geometry(
+                        surface_file, read_metadata=True
+                    )
+                return (
+                    pv.PolyData(vertices, np.c_[np.full(len(faces), 3), faces]),
+                    dict(volume_info) or None,
+                )
             except Exception as e:
                 try:
                     mesh = pv.read(surface_file)
@@ -412,7 +434,7 @@ class Surface:
         if not mesh.is_all_triangles:
             mesh = mesh.triangulate()
 
-        return mesh
+        return mesh, None
 
     ##############################################################################################
     def load_from_arrays(
@@ -1342,6 +1364,63 @@ class Surface:
             return unique_edges
 
     ###############################################################################################
+    def get_map(self, map_name: str, copy: bool = True) -> np.ndarray:
+        """
+        Get the vertex-wise values of a map stored in the surface mesh.
+
+        Parameters
+        ----------
+        map_name : str
+            Name of the map (point data array) to get, e.g. 'thickness' or a
+            parcellation name. Use ``list_overlays()`` to see the names.
+
+        copy : bool, optional
+            If True (default), return an independent copy, so changing it does
+            not change the surface. If False, return the array the mesh stores:
+            changing it changes the map on the surface.
+
+        Returns
+        -------
+        np.ndarray
+            Map values with shape (n_vertices,) for scalar maps or
+            (n_vertices, n_components) for multi-component maps (e.g. colors
+            or normals).
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        ValueError
+            If the map does not exist in the mesh.
+
+        Examples
+        --------
+        >>> surface = Surface('lh.pial')
+        >>> surface.load_scalar_maps('lh.thickness', 'thickness')
+        >>> thickness = surface.get_map('thickness')
+        >>> print(f"Mean thickness: {thickness.mean():.2f} mm")
+
+        See Also
+        --------
+        list_overlays : Names and types of the maps stored in the surface.
+        get_overlay_info : Shape, data type and colortable of a map.
+        """
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        if map_name not in self.mesh.point_data:
+            available = ", ".join(self.mesh.point_data.keys()) or "none"
+            raise ValueError(
+                f"Map '{map_name}' not found in the mesh. Available maps: {available}"
+            )
+
+        # PyVista returns a view of the VTK array: copy it unless asked not to
+        map_data = self.mesh.point_data[map_name]
+        return np.array(map_data, copy=True) if copy else map_data
+
+    ###############################################################################################
     def get_boundary_edges(self) -> np.ndarray:
         """
         Extract only the boundary edges from a triangular mesh.
@@ -1398,14 +1477,127 @@ class Surface:
         edges, counts = self.get_edges(return_counts=True)
         return edges[counts == 2]
 
+    ###############################################################################################
+    def get_edge_graph(self, weighted: bool = True) -> csr_matrix:
+        """
+        Graph of the mesh edges as a symmetric sparse matrix.
+
+        Parameters
+        ----------
+        weighted : bool, default True
+            If True, every edge is weighted by its length (in the units of the
+            vertex coordinates, usually mm). Otherwise the graph is binary.
+
+        Returns
+        -------
+        scipy.sparse.csr_matrix of shape (n_vertices, n_vertices)
+            Entry (i, j) holds the weight of the edge between vertices i and j.
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        Notes
+        -----
+        Zero-length edges (duplicated vertices) get a tiny positive weight
+        (1e-12) so that they are not dropped from the sparse matrix, which would
+        disconnect the graph for shortest-path algorithms.
+
+        Vertices that belong to no face are kept as isolated nodes, so the
+        matrix always has one row per vertex.
+
+        See Also
+        --------
+        get_edges : The unique edges of the mesh.
+        clabtoolkit.networktools.edges_to_csr : Edge list to sparse graph.
+
+        Examples
+        --------
+        >>> from scipy.sparse.csgraph import dijkstra
+        >>> surf = Surface.simulate_surface('sphere', maps=None)
+        >>> graph = surf.get_edge_graph()
+        >>> # Geodesic distance (along the edges) from vertex 0 to every vertex
+        >>> dist = dijkstra(graph, directed=False, indices=0)
+        """
+
+        from . import networktools as cltnet
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        edges = self.get_edges()
+        values = None
+        if weighted:
+            vertices = np.asarray(self.get_vertices(), dtype=np.float64)
+            values = np.linalg.norm(
+                vertices[edges[:, 0]] - vertices[edges[:, 1]], axis=1
+            )
+            values = np.maximum(values, 1e-12)
+
+        return cltnet.edges_to_csr(edges, values, n_vertices=self.mesh.n_points)
+
     ##############################################################################################
-    def compute_normals(self) -> None:
+    def get_enclosed_volume(self, signed: bool = False) -> float:
+        """
+        Volume enclosed by the surface mesh.
+
+        Parameters
+        ----------
+        signed : bool, default False
+            If True, return the signed volume, which is positive when the faces
+            are oriented with their normals pointing outwards and negative when
+            they point inwards. Otherwise return its absolute value.
+
+        Returns
+        -------
+        float
+            Enclosed volume, in the cubed units of the vertex coordinates.
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        Notes
+        -----
+        Sum of the signed volumes of the tetrahedra formed by the origin and
+        every face (divergence theorem). The result is only meaningful for a
+        closed mesh.
+
+        Examples
+        --------
+        >>> surf = Surface.simulate_surface('sphere', radius=10, maps=None)
+        >>> surf.get_enclosed_volume()  # close to 4/3 * pi * 10**3
+        >>> surf.get_enclosed_volume(signed=True) > 0  # Faces oriented outwards
+        True
+        """
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        vertices = np.asarray(self.get_vertices(), dtype=np.float64)
+        faces = self.get_faces()
+        a, b, c = (vertices[faces[:, k]] for k in range(3))
+        volume = float(np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6.0)
+
+        return volume if signed else abs(volume)
+
+    ##############################################################################################
+    def compute_normals(self, outward: bool = False) -> None:
         """
         Compute and store vertex normals for the surface mesh.
 
         Calculates unit normal vectors for each vertex and stores them in the
         mesh point data under the key "Normals". Normals are automatically
         normalized to unit length.
+
+        Parameters
+        ----------
+        outward : bool, default False
+            If True, the normals are flipped when the signed volume of the mesh
+            is negative (faces oriented inwards), so that they point out of a
+            closed surface whatever the face orientation of the file.
 
         Raises
         ------
@@ -1418,7 +1610,8 @@ class Surface:
         -----
         Uses PyVista's built-in normal computation which averages face normals
         at each vertex. The resulting normals are forced to be unit vectors.
-        Overwrites any existing normals in the mesh.
+        Vertices that belong to no face get a zero normal. Overwrites any
+        existing normals in the mesh.
 
         Examples
         --------
@@ -1439,14 +1632,18 @@ class Surface:
 
         # Force the normals to be unit vectors
         if "Normals" in self.mesh.point_data:
-            normals = self.mesh.point_data["Normals"]
-            norms = np.linalg.norm(normals, axis=1)
-            if np.any(norms > 0):
-                self.mesh.point_data["Normals"] = normals / norms[:, np.newaxis]
-            else:
+            normals = np.asarray(self.mesh.point_data["Normals"], dtype=np.float64)
+            norms = np.linalg.norm(normals, axis=1, keepdims=True)
+            if not np.any(norms > 0):
                 raise RuntimeError(
                     "Computed normals have zero length. Cannot normalize."
                 )
+            normals = np.divide(
+                normals, norms, out=np.zeros_like(normals), where=norms > 0
+            )
+            if outward and self.get_enclosed_volume(signed=True) < 0:
+                normals = -normals
+            self.mesh.point_data["Normals"] = normals
 
     ##############################################################################################
     def get_normals(self) -> np.ndarray | None:
@@ -1898,6 +2095,10 @@ class Surface:
                 self._load_gifti_map(scalar_map, maps_names)
                 return
 
+            if scalar_map.lower().endswith((".mgh", ".mgz")):
+                self._load_mgh_map(scalar_map, maps_names)
+                return
+
             # Read the map file into a DataFrame. Only a file that cannot be read
             # as a table is treated as a FreeSurfer morphometry file.
             try:
@@ -1993,6 +2194,48 @@ class Surface:
             self.mesh.point_data[map_name] = array
 
     ##############################################################################################
+    def _load_mgh_map(self, map_file: str, maps_names: list[str] = None) -> None:
+        """Load a FreeSurfer MGH/MGZ surface map (one value per vertex, stored as a
+        volume of shape (n_vertices, 1, 1), or (n_vertices, 1, 1, n_frames)) as
+        vertex-wise maps."""
+
+        data = np.asarray(nib.load(map_file).get_fdata(), dtype=np.float64)
+
+        if (
+            data.ndim < 3
+            or data.shape[0] != self.mesh.n_points
+            or (np.prod(data.shape[1:3]) != 1)
+        ):
+            raise ValueError(
+                f"Map file {map_file} does not match the number of vertices"
+            )
+
+        frames = data.reshape(self.mesh.n_points, -1)
+
+        if maps_names is None:
+            # lh.thickness.mgz -> thickness, sub-01_hemi-L_thickness.mgh -> thickness
+            stem = os.path.basename(map_file)
+            for suffix in (".mgh", ".mgz"):
+                if stem.lower().endswith(suffix):
+                    stem = stem[: -len(suffix)]
+                    break
+            if stem.split(".")[0] in ("lh", "rh") and "." in stem:
+                stem = stem.split(".", 1)[1]
+            stem = stem.split("_")[-1] or stem
+            maps_names = (
+                [stem]
+                if frames.shape[1] == 1
+                else [f"{stem}_{i}" for i in range(frames.shape[1])]
+            )
+        elif len(maps_names) != frames.shape[1]:
+            raise ValueError(
+                "Length of maps_names must match the number of frames in the MGH file"
+            )
+
+        for i, map_name in enumerate(maps_names):
+            self.mesh.point_data[map_name] = frames[:, i]
+
+    ##############################################################################################
     def _load_morph_file(self, map_file: str, maps_names: list[str] = None) -> None:
         """Load a FreeSurfer morphometry file (e.g. lh.thickness) as a vertex-wise map."""
 
@@ -2040,11 +2283,14 @@ class Surface:
             Name of the overlay to export, as listed by :meth:`list_overlays`.
 
         filename : str or Path
-            Output file. The extension matching the chosen format is appended when
-            it is missing: '.annot' for a parcellation and '.mgh', '.mgz' or '.gii'
-            for a map, while the extensionless FreeSurfer morphometry format is
-            left untouched. For a map, the extension also selects the format
-            unless ``map_format`` is given.
+            Output file. For a parcellation, '.annot' is appended when it is
+            missing. For a map, the extension selects the format and the name is
+            used as given:
+
+            - '.mgh' or '.mgz': FreeSurfer MGH volume of shape (n_vertices, 1, 1).
+            - '.gii': GIFTI functional/shape file (e.g. ``lh.thickness.shape.gii``).
+            - Any other extension, or none: FreeSurfer binary morphometry file
+              (e.g. ``lh.thickness``).
 
         overwrite : bool, default False
             Whether to overwrite an existing file.
@@ -2052,8 +2298,8 @@ class Surface:
         Returns
         -------
         str
-            Path of the file that was written, which may differ from ``filename``
-            when an extension had to be appended.
+            Path of the file that was written. It differs from ``filename`` when
+            '.annot' was appended to the name of a parcellation.
 
         Raises
         ------
@@ -2063,8 +2309,8 @@ class Surface:
         ValueError
             If ``overlay_name`` or ``filename`` is invalid, if the overlay does not
             exist, if the overlay is not vertex-wise scalar data (colors or normals
-            cannot be exported this way), if ``map_format`` is unknown, or if the
-            file exists and ``overwrite`` is False.
+            cannot be exported this way), or if the file exists and ``overwrite``
+            is False.
 
         FileNotFoundError
             If the output directory does not exist.
@@ -2077,10 +2323,14 @@ class Surface:
 
         Notes
         -----
-        The 'curv' format is FreeSurfer's binary morphometry format, the one used
-        by files such as ``lh.thickness`` or ``lh.curv``, and it stores one float
-        per vertex without any header naming the measurement, so the meaning is
-        carried by the file name alone.
+        The FreeSurfer binary morphometry format, the one used by files such as
+        ``lh.thickness`` or ``lh.curv``, stores one float per vertex without any
+        header naming the measurement, so the meaning is carried by the file name
+        alone. Because it is the fallback, a map written to a name with an
+        unrecognized extension (e.g. ``map.txt``) is also stored in this binary
+        format.
+
+        Maps are written as float32 in every format.
 
         Colortables are exported by :meth:`export_annotation`, which works on a
         copy, so the colortable of this surface is never modified.
@@ -2173,12 +2423,18 @@ class Surface:
         elif map_format == "gii":
             gifti_image = nib.gifti.GiftiImage()
             gifti_image.add_gifti_data_array(
-                nib.gifti.GiftiDataArray(values, intent="NIFTI_INTENT_SHAPE")
+                nib.gifti.GiftiDataArray(
+                    values,
+                    intent="NIFTI_INTENT_SHAPE",
+                    datatype="NIFTI_TYPE_FLOAT32",
+                    meta={"Name": overlay_name},
+                )
             )
             nib.save(gifti_image, filename)
 
         else:
-            nib.freesurfer.write_morph_data(filename, values)
+            # FreeSurfer stores the number of faces of the surface in the header
+            nib.freesurfer.write_morph_data(filename, values, fnum=self.mesh.n_cells)
 
         return filename
 
@@ -2995,6 +3251,68 @@ class Surface:
         except Exception:
             # If there's any issue with active scalars, just continue
             pass
+
+    ##############################################################################################
+    def copy_maps(
+        self, source: "Surface", maps: str | list[str], overwrite: bool = False
+    ) -> list[str]:
+        """
+        Copy maps (and their colortables) from another surface with the same vertices.
+
+        Parameters
+        ----------
+        source : Surface
+            Surface the maps are copied from. It must have the same number of vertices.
+
+        maps : str or list of str
+            Name(s) of the maps to copy.
+
+        overwrite : bool, default False
+            If False, the maps that already exist in this surface are not copied.
+
+        Returns
+        -------
+        list of str
+            Names of the maps that were copied.
+
+        Raises
+        ------
+        ValueError
+            If the number of vertices differs or a map is not in the source surface.
+
+        Examples
+        --------
+        >>> white.copy_maps(pial, ["thickness", "aparc"])
+        ['thickness', 'aparc']
+        """
+
+        if source.mesh.n_points != self.mesh.n_points:
+            raise ValueError(
+                f"The source surface has {source.mesh.n_points} vertices and this one "
+                f"{self.mesh.n_points}"
+            )
+
+        maps = cltmisc.to_list(maps)
+        missing = [m for m in maps if m not in source.mesh.point_data]
+        if missing:
+            raise ValueError(f"Maps not found in the source surface: {missing}")
+
+        copied = []
+        for map_name in maps:
+            if map_name in self.mesh.point_data and not overwrite:
+                continue
+
+            self.mesh.point_data[map_name] = np.array(source.mesh.point_data[map_name])
+
+            # The colortable goes with the map; an old one would not match the new values
+            if map_name in source.colortables:
+                self.colortables[map_name] = copy.deepcopy(source.colortables[map_name])
+            else:
+                self.colortables.pop(map_name, None)
+
+            copied.append(map_name)
+
+        return copied
 
     ##############################################################################################
     def get_overlay_info(self, overlay_name: str) -> dict:
@@ -4139,6 +4457,11 @@ class Surface:
         neuroimaging workflows. The format stores only geometry data;
         additional data like parcellations are saved separately as .annot files.
 
+        FreeSurfer tools read the coordinates as tkregister RAS of the volume stored
+        in :attr:`volume_info`, which is kept from the loaded file. If the vertices
+        were moved to scanner RAS with :meth:`apply_cras`, move them back with
+        ``apply_cras(..., inverse=True)`` before exporting.
+
         Examples
         --------
         >>> surface.export_to_freesurfer("lh.pial")
@@ -4171,10 +4494,106 @@ class Surface:
         vertices = self.mesh.points
         faces = self.mesh.regular_faces
 
-        # Use nibabel to write FreeSurfer geometry
-        nib.freesurfer.write_geometry(filename, vertices, faces)
+        # Use nibabel to write FreeSurfer geometry, with the volume geometry of the
+        # source file so FreeSurfer tools place the surface in scanner space
+        nib.freesurfer.write_geometry(
+            filename, vertices, faces, volume_info=self.volume_info or ()
+        )
 
     ##############################################################################################
+    def map_to_annotation(
+        self, map_name: str, annot_id: str = None
+    ) -> cltfree.AnnotParcellation:
+        """
+        Convert a map with a colortable into an AnnotParcellation object.
+
+        The vertex-wise values of the map become the region codes of the
+        annotation, and its colortable gives the region colors and names.
+
+        Parameters
+        ----------
+        map_name : str
+            Name of the map to convert. It must have an entry in
+            ``self.colortables``.
+
+        annot_id : str, optional
+            ID of the annotation. If None, the map name is used.
+
+        Returns
+        -------
+        AnnotParcellation
+            The parcellation, independent of this surface: changing one does not
+            change the other. Its colors are between 0 and 255, as for an
+            annotation read from a file, and regions of the colortable that no
+            vertex belongs to are left out. The opacity of the surface colortable
+            is not kept: the fourth column of the annotation colortable is the
+            FreeSurfer transparency, set to 0.
+
+        Raises
+        ------
+        RuntimeError
+            If no surface data has been loaded.
+
+        ValueError
+            If the map does not exist, if it has no colortable, if it is not a
+            vertex-wise map of integer values, or if none of its values belongs to
+            the colortable.
+
+        See Also
+        --------
+        load_annotation : Attach an AnnotParcellation to a surface.
+        export_annotation : Write a map with a colortable to a .annot file.
+
+        Examples
+        --------
+        >>> from clabtoolkit.freesurfertools import AnnotParcellation
+        >>> surf = Surface.simulate_surface('icosphere', nsub=4, seed=0)
+        >>> parc = AnnotParcellation.simulate_annotation(surf, n_regions=3, seed=0)
+        >>> surf.load_annotation(parc, 'simulated')
+        >>> annot = surf.map_to_annotation('simulated')
+        >>> annot.regnames
+        ['auto-roi-001', 'auto-roi-002', 'auto-roi-003']
+        >>> annot.save_annotation('/tmp/lh.simulated.annot')  # doctest: +SKIP
+        """
+
+        if not self.is_loaded():
+            raise RuntimeError("No surface data loaded. Load data first.")
+
+        if not isinstance(map_name, str) or not map_name:
+            raise ValueError("map_name must be a non-empty string")
+
+        if map_name not in self.mesh.point_data:
+            raise ValueError(
+                f"Map '{map_name}' not found in mesh point data. "
+                f"Available maps: {sorted(self.mesh.point_data.keys())}"
+            )
+
+        if map_name not in self.colortables:
+            raise ValueError(
+                f"Map '{map_name}' has no colortable. Only maps with a colortable "
+                "(parcellations) can be converted to an annotation"
+            )
+
+        ctable_info = self.colortables[map_name]
+
+        # The fourth column is the opacity of the surface colortable, while in
+        # FreeSurfer it is the transparency, 0 in most annotations.
+        # load_annotation reads that 0 back as fully opaque.
+        regtable = np.array(ctable_info["color_table"], dtype=np.float64)
+        regtable[:, 3] = 0
+
+        # The AnnotParcellation copies the values, the colortable and the names
+        annot_obj = cltfree.AnnotParcellation(
+            codes=np.asarray(self.mesh.point_data[map_name]),
+            regtable=regtable,
+            regnames=ctable_info["names"],
+            annot_id=map_name if annot_id is None else annot_id,
+            hemi=self.hemi,
+        )
+
+        return annot_obj
+
+    ###############################################################################################
     def export_annotation(
         self,
         filename: str,
@@ -4246,21 +4665,11 @@ class Surface:
         if parc_name not in self.mesh.point_data:
             raise ValueError(f"Map '{parc_name}' not found in mesh point data")
 
-        # Extract the annotation data
-        maps_array = self.mesh.point_data[parc_name]
-
-        # If there is a colortable for this map, use it. A copy is sent because
-        # AnnotParcellation rescales the colors and removes the unused regions
-        # in place, which would corrupt the colortable of this surface.
+        # If there is a colortable for this map, save it in FreeSurfer format.
+        # map_to_annotation works on copies, so the colortable of this surface is
+        # never modified.
         if parc_name in self.colortables:
-            ctable = copy.deepcopy(self.colortables[parc_name]["color_table"])
-            struct_names = copy.deepcopy(self.colortables[parc_name]["names"])
-
-            # Saving the annotation data in FreeSurfer format
-            annot_obj = cltfree.AnnotParcellation()
-            annot_obj.create_from_data(
-                maps_array, ctable, struct_names, annot_id=parc_name
-            )
+            annot_obj = self.map_to_annotation(parc_name)
             annot_obj.save_annotation(filename, overwrite=overwrite)
         else:
             print(

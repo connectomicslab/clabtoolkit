@@ -5,6 +5,7 @@ synthetic arrays and images written to a temporary folder.
 """
 
 import json
+import os
 import shutil
 
 import nibabel as nib
@@ -14,6 +15,8 @@ import pytest
 import clabtoolkit.colorstools as cltcol
 import clabtoolkit.imagetools as cltimg
 import clabtoolkit.imagetools_utils as imgutils
+
+from .ants_utils import image_centroid, save_ants_transforms, save_blob
 
 AFFINE_MNI = np.array(
     [
@@ -916,6 +919,68 @@ class TestReorientImage:
 
 
 class TestApplyMultiTransf:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "sub-01_from-T1w_to-dwi",
+            "sub-01_from-T1w_to-dwi_xfm.mat",
+            "sub-01_from-T1w_to-dwi_desc-iwarp_xfm.nii.gz",
+        ],
+    )
+    def test_get_ants_transform_files(self, name):
+        base = os.path.join("xfm", "sub-01_from-T1w_to-dwi")
+        assert cltimg.get_ants_transform_files(os.path.join("xfm", name)) == (
+            base + "_desc-affine_xfm.mat",
+            base + "_desc-warp_xfm.nii.gz",
+            base + "_desc-iwarp_xfm.nii.gz",
+        )
+
+    @pytest.mark.parametrize(
+        "existing, name, expected",
+        [
+            # Only the rigid transformation exists
+            (["rigid"], "sub-01", "rigid"),
+            (["rigid"], "sub-01_desc-affine_xfm.mat", "rigid"),
+            # Both exist: the affine, unless the rigid one is asked for
+            (["affine", "rigid"], "sub-01", "affine"),
+            (["affine", "rigid"], "sub-01_desc-rigid_xfm.mat", "rigid"),
+            # Neither exists: the affine name, unless the rigid one is asked for
+            ([], "sub-01", "affine"),
+            ([], "sub-01_desc-rigid_xfm.mat", "rigid"),
+        ],
+    )
+    def test_rigid_transforms(self, tmp_path, existing, name, expected):
+        for desc in existing:
+            open(
+                os.path.join(str(tmp_path), f"sub-01_desc-{desc}_xfm.mat"), "w"
+            ).close()
+
+        affine, warp, iwarp = cltimg.get_ants_transform_files(
+            os.path.join(str(tmp_path), name)
+        )
+        assert affine == os.path.join(str(tmp_path), f"sub-01_desc-{expected}_xfm.mat")
+        assert warp == os.path.join(str(tmp_path), "sub-01_desc-warp_xfm.nii.gz")
+        assert iwarp == os.path.join(str(tmp_path), "sub-01_desc-iwarp_xfm.nii.gz")
+
+    @pytest.mark.skipif(
+        shutil.which("antsApplyTransforms") is None, reason="ANTs is not installed"
+    )
+    def test_the_inverse_undoes_the_transformation(self, tmp_path):
+        """An image moved to the fixed space and back ends where it started. The
+        affine scales the image, so this fails if the inverse chain is reversed."""
+        xfm = save_ants_transforms(str(tmp_path))
+        point = np.array([10.0, -6.0, 8.0])
+        moving = os.path.join(str(tmp_path), "moving.nii.gz")
+        fixed = os.path.join(str(tmp_path), "fixed.nii.gz")
+        back = os.path.join(str(tmp_path), "back.nii.gz")
+        save_blob(moving, point)
+
+        cltimg.apply_multi_transf(moving, fixed, moving, xfm, interp_order=1)
+        cltimg.apply_multi_transf(fixed, back, moving, xfm, interp_order=1, invert=True)
+
+        assert not np.allclose(image_centroid(fixed), point, atol=1.0)
+        np.testing.assert_allclose(image_centroid(back), point, atol=0.3)
+
     def test_unsupported_interpolation(self, brain_images, tmp_path):
         with pytest.raises(ValueError):
             cltimg.apply_multi_transf(

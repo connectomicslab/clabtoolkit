@@ -1,5 +1,7 @@
 """Tests for clabtoolkit.colorstools."""
 
+import os
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -696,6 +698,31 @@ class TestColorTableLoaderWriting:
         out = tmp_path / "sub" / "legacy.lut"
         cltcol.ColorTableLoader.write_luttable(ctab_dict, str(out))
         assert cltcol.ColorTableLoader(out).name == ctab_dict["name"]
+
+    def test_write_luttable_headerlines(self, tmp_path, ctab_dict):
+        loader = cltcol.ColorTableLoader
+        out = os.path.join(str(tmp_path), "hdr.lut")
+
+        def first_lines(path, n=2):
+            with open(path) as f:
+                return f.read().splitlines()[:n]
+
+        # Explicit header lines are written, commented if needed
+        loader.write_luttable(
+            ctab_dict, out, headerlines=["# First line", "Second line"]
+        )
+        assert first_lines(out) == ["# First line", "# Second line"]
+        # Header lines read from a file survive a load/write round trip
+        col_dict = loader.load_colortable(out)
+        assert col_dict["headerlines"] == ["First line", "Second line"]
+        loader.write_luttable(col_dict, out)
+        assert first_lines(out) == ["# First line", "# Second line"]
+        # Without header lines, a default timestamp header is written
+        plain = {k: v for k, v in ctab_dict.items() if k != "headerlines"}
+        lines = loader.write_luttable(plain)
+        assert lines[0].startswith("# $Id:")
+        with pytest.raises(ValueError, match="headerlines"):
+            loader.write_luttable(ctab_dict, headerlines=5)
 
     def test_write_tsvtable(self, tmp_path, ctab_dict):
         out = tmp_path / "regions.tsv"
